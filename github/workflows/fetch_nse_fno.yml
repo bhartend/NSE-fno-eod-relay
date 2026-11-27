@@ -1,0 +1,46 @@
+name: Fetch NSE F&O EOD Data
+
+on:
+  schedule:
+    - cron: '45 12 * * 1-5'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  fetch-nse:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v4
+
+      - name: Download & Extract NSE F&O Bhavcopy + MWPL
+        run: |
+          mkdir -p data
+          IST_YYYYMMDD=$(TZ="Asia/Kolkata" date +%Y%m%d)
+          IST_DDMMYYYY=$(TZ="Asia/Kolkata" date +%d%m%Y)
+          UA="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+
+          FO_URL="https://nsearchives.nseindia.com/content/fo/BhavCopy_NSE_FO_0_0_0_${IST_YYYYMMDD}_F_0000.csv.zip"
+          MWPL_URL="https://nsearchives.nseindia.com/archives/nsccl/mwpl/combineoi_${IST_DDMMYYYY}.csv"
+
+          if curl -f -s -A "$UA" -H "Referer: https://www.nseindia.com/" "$FO_URL" -o fo.zip; then
+            unzip -p fo.zip > data/latest_fo_bhavcopy.csv
+            echo "$IST_YYYYMMDD" > data/last_updated.txt
+          else
+            echo "F&O Bhavcopy not published yet or market holiday for $IST_YYYYMMDD"
+          fi
+
+          if curl -f -s -A "$UA" -H "Referer: https://www.nseindia.com/" "$MWPL_URL" -o mwpl.csv; then
+            mv mwpl.csv data/latest_mwpl.csv
+          else
+            echo "MWPL file not available for $IST_DDMMYYYY"
+          fi
+
+      - name: Commit updated EOD files
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add data/
+          git diff --quiet && git diff --staged --quiet || (git commit -m "Update NSE F&O EOD data" && git push)
