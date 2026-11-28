@@ -57,34 +57,49 @@ jobs:
 
           s = requests.Session()
           headers = {
-              "User-Agent": "Mozilla/5.0",
-              "Referer": "https://www.nseindia.com/",
+              "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+              "Accept": "application/json, text/plain, */*",
+              "Accept-Language": "en-US,en;q=0.9",
+              "Referer": "https://www.nseindia.com/get-quotes/equity?symbol=RELIANCE",
+              "Connection": "keep-alive",
           }
-          try:
-              s.get("https://www.nseindia.com/", headers=headers, timeout=10)
-          except Exception:
-              pass
 
-          rows = []
-          for sym in sorted(syms):
-              m = sec = ind = bind = "Other"
+          def warm_session():
               try:
-                  r = s.get(
-                      "https://www.nseindia.com/api/quote-equity",
-                      params={"symbol": sym},
-                      headers=headers,
-                      timeout=10,
-                  )
-                  if r.status_code == 200:
-                      info = (r.json() or {}).get("industryInfo") or {}
-                      m = info.get("macro") or "Other"
-                      sec = info.get("sector") or "Other"
-                      ind = info.get("industry") or "Other"
-                      bind = info.get("basicIndustry") or "Other"
+                  s.get("https://www.nseindia.com/get-quotes/equity?symbol=RELIANCE", headers=headers, timeout=15)
+                  time.sleep(0.5)
               except Exception:
                   pass
+
+          warm_session()
+
+          rows = []
+          for idx, sym in enumerate(sorted(syms)):
+              m = sec = ind = bind = "Other"
+              for attempt in range(2):
+                  try:
+                      r = s.get(
+                          "https://www.nseindia.com/api/quote-equity",
+                          params={"symbol": sym},
+                          headers=headers,
+                          timeout=12,
+                      )
+                      if r.status_code == 200:
+                          info = (r.json() or {}).get("industryInfo") or {}
+                          m = info.get("macro") or "Other"
+                          sec = info.get("sector") or "Other"
+                          ind = info.get("industry") or "Other"
+                          bind = info.get("basicIndustry") or "Other"
+                          break
+                      elif r.status_code in (401, 403):
+                          warm_session()
+                  except Exception:
+                      if attempt == 0:
+                          warm_session()
               rows.append([sym, m, sec, ind, bind])
-              time.sleep(0.25)
+              if (idx + 1) % 25 == 0:
+                  warm_session()
+              time.sleep(0.35)
 
           out_path.parent.mkdir(parents=True, exist_ok=True)
           with out_path.open("w", newline="", encoding="utf-8") as f:
