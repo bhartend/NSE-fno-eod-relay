@@ -15,52 +15,21 @@ jobs:
       - name: Checkout repo
         uses: actions/checkout@v4
 
-      - name: Download & Extract NSE F&O Bhavcopy + History
-        run: |
-          mkdir -p data/history
-          TZ="Asia/Kolkata"
-          TODAY=$(date +%Y%m%d)
-          ZIP_NAME="BhavCopy_NSE_FO_0_0_0_${TODAY}_F_0000.csv.zip"
-          URL="https://nsearchives.nseindia.com/content/fo/${ZIP_NAME}"
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
 
-          echo "Fetching today's Bhavcopy for ${TODAY}..."
-          curl -sL -A "Mozilla/5.0" -H "Referer: https://www.nseindia.com/" "$URL" -o /tmp/fo_today.zip
-          if unzip -tq /tmp/fo_today.zip >/dev/null 2>&1; then
-            unzip -p /tmp/fo_today.zip > data/latest_fo_bhavcopy.csv
-            echo "$TODAY" > data/last_updated.txt
-            echo "Saved today's Bhavcopy for ${TODAY}"
-          else
-            echo "Today's Bhavcopy not available yet for ${TODAY}"
-          fi
+      - name: Install dependencies
+        run: pip install requests
 
-          PRIOR_DATES="20261126 20261125 20261124 20261123 20261120 20261119 20261118 20261117 20261116 20261113"
-          > data/history/available_dates.txt
+      - name: Fetch NSE F&O, MWPL, FII Macro, Cash Delivery & Events
+        run: python scripts/fetch_daily_data.py
 
-          for D in $PRIOR_DATES; do
-            if [ -f "data/history/fo_${D}.csv" ]; then
-              echo "$D" >> data/history/available_dates.txt
-              continue
-            fi
-            P_ZIP="BhavCopy_NSE_FO_0_0_0_${D}_F_0000.csv.zip"
-            P_URL="https://nsearchives.nseindia.com/content/fo/${P_ZIP}"
-            curl -sL -A "Mozilla/5.0" -H "Referer: https://www.nseindia.com/" "$P_URL" -o /tmp/fo_${D}.zip
-            if unzip -tq /tmp/fo_${D}.zip >/dev/null 2>&1; then
-              unzip -p /tmp/fo_${D}.zip > "data/history/fo_${D}.csv"
-              echo "$D" >> data/history/available_dates.txt
-              echo "Backfilled historical Bhavcopy for ${D}"
-            else
-              echo "No Bhavcopy for ${D} (holiday/weekend/unavailable)"
-            fi
-          done
-
-      - name: Commit updated EOD files
+      - name: Commit & Push Updated Data
         run: |
           git config --local user.email "github-actions[bot]@users.noreply.github.com"
           git config --local user.name "github-actions[bot]"
           git add data/
-          if git diff --staged --quiet; then
-            echo "No new EOD data to commit"
-          else
-            git commit -m "Update NSE F&O EOD & historical Bhavcopies"
-            git push
-          fi
+          git diff --quiet && git diff --staged --quiet || git commit -m "Update NSE F&O EOD, MWPL, FII, Delivery & 25D History"
+          git push
