@@ -113,8 +113,23 @@ def find_latest_and_history_fo(target_trading_days=25):
 
 
 def download_mwpl(valid_dates):
-    for dt in valid_dates[:5]:
+    latest_saved = False
+    keep_set = {d.strftime("%Y%m%d") for d in valid_dates}
+
+    for dt in valid_dates:
+        ymd = dt.strftime("%Y%m%d")
         dmy = dt.strftime("%d%m%Y")
+        hist_path = f"data/history/mwpl_{ymd}.csv"
+
+        if os.path.exists(hist_path) and os.path.getsize(hist_path) > 500:
+            if not latest_saved:
+                with open(hist_path, "r", encoding="utf-8", errors="replace") as f:
+                    latest_content = f.read()
+                with open("data/latest_mwpl.csv", "w", encoding="utf-8") as f:
+                    f.write(latest_content)
+                latest_saved = True
+            continue
+
         url = f"https://nsearchives.nseindia.com/archives/nsccl/mwpl/combineoi_{dmy}.zip"
         raw = fetch_url(url)
         if not raw:
@@ -135,7 +150,6 @@ def download_mwpl(valid_dates):
         isin_i = next((i for i, h in enumerate(hdr) if "isin" in h), 1)
 
         out_rows = [["Date", "ISIN", "Symbol", "MWPL", "OpenInterest", "MWPL_Pct"]]
-        ymd = dt.strftime("%Y%m%d")
         for r in rows[1:]:
             if len(r) <= max(sym_i, mwpl_i, oi_i):
                 continue
@@ -152,11 +166,27 @@ def download_mwpl(valid_dates):
             out_rows.append([ymd, isin, sym, mwpl_val, oi_val, pct])
 
         if len(out_rows) > 10:
-            with open("data/latest_mwpl.csv", "w", newline="", encoding="utf-8") as f:
+            with open(hist_path, "w", newline="", encoding="utf-8") as f:
                 csv.writer(f).writerows(out_rows)
-            print(f"Saved real MWPL for {ymd} ({len(out_rows)-1} stocks)")
-            return
-    print("Warning: Could not download real MWPL file.")
+            print(f"Saved MWPL history for {ymd} ({len(out_rows)-1} stocks)")
+            if not latest_saved:
+                with open("data/latest_mwpl.csv", "w", newline="", encoding="utf-8") as f:
+                    csv.writer(f).writerows(out_rows)
+                latest_saved = True
+            time.sleep(0.6)
+
+    # Keep only the latest 25 MWPL files in data/history
+    for fname in os.listdir("data/history"):
+        if fname.startswith("mwpl_") and fname.endswith(".csv"):
+            fymd = fname[5:13]
+            if fymd not in keep_set:
+                try:
+                    os.remove(os.path.join("data/history", fname))
+                except OSError:
+                    pass
+
+    if not latest_saved:
+        print("Warning: Could not download real MWPL file.")
 
 
 def download_fii_macro(valid_dates):
