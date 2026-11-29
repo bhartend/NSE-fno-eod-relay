@@ -1,0 +1,33 @@
+name: One-Time 52W Historical Backfill
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  backfill:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install dependencies
+        run: pip install requests
+
+      - name: Run 52-Week Historical Backfill
+        run: python scripts/backfill_weekly_scores.py
+
+      - name: Commit & Push Backfill CSV
+        run: |
+          git config --local user.email "github-actions[bot]@users.noreply.github.com"
+          git config --local user.name "github-actions[bot]"
+          git add data/backfill_weekly_stocks.csv
+          git diff --quiet && git diff --staged --quiet || git commit -m "Add 52-week historical weekly score backfill"
+          git push
