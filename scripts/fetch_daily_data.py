@@ -1,0 +1,343 @@
+import csv
+import io
+import os
+import time
+import zipfile
+from datetime import datetime, timedelta, timezone
+import requests
+
+IST = timezone(timedelta(hours=5, minutes=30))
+HEADERS = {
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36",
+    "Accept": "*/*",
+    "Referer": "https://www.nseindia.com/",
+}
+
+os.makedirs("data/history", exist_ok=True)
+os.makedirs("data/deliv_history", exist_ok=True)
+
+session = requests.Session()
+session.headers.update(HEADERS)
+
+
+def fetch_url(url, timeout=30):
+    try:
+        r = session.get(url, timeout=timeout)
+        if r.status_code == 200 and len(r.content) > 200:
+            return r.content
+    except Exception as e:
+        print(f"Fetch error for {url}: {e}")
+    return None
+
+
+def extract_first_csv(zip_bytes):
+    try:
+        with zipfile.ZipFile(io.BytesIO(zip_bytes)) as zf:
+            csv_names = [n for n in zf.namelist() if n.lower().endswith(".csv")]
+            if not csv_names:
+                return None
+            return zf.read(csv_names[0]).decode("utf-8", errors="replace")
+    except Exception as e:
+        print(f"Zip extract error: {e}")
+        return None
+
+
+def download_fo_bhavcopy(dt):
+    ymd = dt.strftime("%Y%m%d")
+    url = f"https://nsearchives.nseindia.com/content/fo/BhavCopy_NSE_FO_0_0_0_{ymd}_F_0000.csv.zip"
+    raw = fetch_url(url)
+    if not raw:
+        return None
+    return extract_first_csv(raw)
+
+
+def find_latest_and_history_fo(target_trading_days=25):
+    now_ist = datetime.now(IST).date()
+    valid_dates = []
+    latest_csv = None
+    latest_ymd = None
+
+    # Walk backward up to 60 calendar days to collect 25 valid trading days
+    for offset in range(0, 60):
+        dt = now_ist - timedelta(days=offset)
+        if dt.weekday() >= 5:  # Skip Sat/Sun
+            continue
+        ymd = dt.strftime("%Y%m%d")
+        hist_path = f"data/history/fo_{ymd}.csv"
+
+        if os.path.exists(hist_path) and os.path.getsize(hist_path) > 1000:
+            valid_dates.append(dt)
+            if latest_ymd is None:
+                latest_ymd = ymd
+                with open(hist_path, "r", encoding="utf-8", errors="replace") as f:
+                    latest_csv = f.read()
+        else:
+            csv_text = download_fo_bhavcopy(dt)
+            if csv_text and "FinInstrmTp" in csv_text[:500]:
+                with open(hist_path, "w", encoding="utf-8") as f:
+                    f.write(csv_text)
+                print(f"Saved F&O Bhavcopy for {ymd}")
+                valid_dates.append(dt)
+                if latest_ymd is None:
+                    latest_ymd = ymd
+                    latest_csv = csv_text
+                time.sleep(0.8)
+
+        if len(valid_dates) >= target_trading_days:
+            break
+
+    if not latest_ymd or not latest_csv:
+        raise RuntimeError("Could not find any recent NSE F&O Bhavcopy.")
+
+    with open("data/latest_fo_bhavcopy.csv", "w", encoding="utf-8") as f:
+        f.write(latest_csv)
+    with open("data/last_updated.txt", "w", encoding="utf-8") as f:
+        f.write(latest_ymd)
+
+    # Keep only the latest 25 files in data/history and write index
+    valid_ymds = sorted([d.strftime("%Y%m%d") for d in valid_dates])
+    keep_set = set(valid_ymds)
+    for fname in os.listdir("data/history"):
+        if fname.startswith("fo_") and fname.endswith(".csv"):
+            fymd = fname[3:11]
+            if fymd not in keep_set:
+                try:
+                    os.remove(os.path.join("data/history", fname))
+                except OSError:
+                    pass
+
+    with open("data/history/available_dates.txt", "w", encoding="utf-8") as f:
+        f.write("\n".join(valid_ymds) + "\n")
+
+    return valid_dates  # newest first
+
+
+def download_mwpl(valid_dates):
+    for dt in valid_dates[:5]:
+        dmy = dt.strftime("%d%m%Y")
+        url = f"https://nsearchives.nseindia.com/archives/nsccl/mwpl/combineoi_{dmy}.zip"
+        raw = fetch_url(url)
+        if not raw:
+            continue
+        csv_text = extract_first_csv(raw)
+        if not csv_text:
+            continue
+
+        reader = csv.reader(io.StringIO(csv_text))
+        rows = list(reader)
+        if len(rows) < 2:
+            continue
+
+        hdr = [h.strip().lower() for h in rows[0]]
+        sym_i = next((i for i, h in enumerate(hdr) if "nse symbol" in h or h == "symbol"), 2)
+        mwpl_i = next((i for i, h in enumerate(hdr) if "mwpl" in h), 3)
+        oi_i = next((i for i, h in enumerate(hdr) if "open interest" in h), 4)
+        isin_i = next((i for i, h in enumerate(hdr) if "isin" in h), 1)
+
+        out_rows = [["Date", "ISIN", "Symbol", "MWPL", "OpenInterest", "MWPL_Pct"]]
+        ymd = dt.strftime("%Y%m%d")
+        for r in rows[1:]:
+            if len(r) <= max(sym_i, mwpl_i, oi_i):
+                continue
+            sym = r[sym_i].strip()
+            isin = r[isin_i].strip() if len(r) > isin_i else ""
+            try:
+                mwpl_val = float(r[mwpl_i].replace(",", "").strip())
+                oi_val = float(r[oi_i].replace(",", "").strip())
+            except ValueError:
+                continue
+            if not sym or mwpl_val <= 0:
+                continue
+            pct = round((oi_val / mwpl_val) * 100.0, 2)
+            out_rows.append([ymd, isin, sym, mwpl_val, oi_val, pct])
+
+        if len(out_rows) > 10:
+            with open("data/latest_mwpl.csv", "w", newline="", encoding="utf-8") as f:
+                csv.writer(f).writerows(out_rows)
+            print(f"Saved real MWPL for {ymd} ({len(out_rows)-1} stocks)")
+            return
+    print("Warning: Could not download real MWPL file.")
+
+
+def download_fii_macro(valid_dates):
+    parsed_days = []
+    for dt in valid_dates[:5]:
+        dmy = dt.strftime("%d%m%Y")
+        url = f"https://nsearchives.nseindia.com/content/nsccl/fao_participant_oi_{dmy}.csv"
+        raw = fetch_url(url)
+        if not raw:
+            continue
+        text = raw.decode("utf-8", errors="replace")
+        lines = [ln for ln in text.splitlines() if ln.strip()]
+        # Find header line starting with Client Type
+        start_idx = next((i for i, ln in enumerate(lines) if "Client Type" in ln), None)
+        if start_idx is None:
+            continue
+        reader = csv.DictReader(lines[start_idx:])
+        day_data = {"date": dt.strftime("%Y%m%d"), "rows": {}}
+        for r in reader:
+            ctype = (r.get("Client Type") or "").strip().upper()
+            if ctype in ("FII", "DII", "PRO", "CLIENT"):
+                def num(k):
+                    try:
+                        return float(str(r.get(k, "0")).replace(",", "").strip())
+                    except ValueError:
+                        return 0.0
+                idx_long = num("Future Index Long")
+                idx_short = num("Future Index Short")
+                stk_long = num("Future Stock Long")
+                stk_short = num("Future Stock Short")
+                day_data["rows"][ctype] = {
+                    "idx_long": idx_long,
+                    "idx_short": idx_short,
+                    "idx_net": idx_long - idx_short,
+                    "idx_long_pct": round((idx_long / (idx_long + idx_short)) * 100, 2) if (idx_long + idx_short) > 0 else 0,
+                    "stk_long": stk_long,
+                    "stk_short": stk_short,
+                    "stk_net": stk_long - stk_short,
+                }
+        if "FII" in day_data["rows"]:
+            parsed_days.append(day_data)
+        if len(parsed_days) >= 2:
+            break
+        time.sleep(0.5)
+
+    if not parsed_days:
+        print("Warning: Could not download Participant OI.")
+        return
+
+    cur = parsed_days[0]
+    prev = parsed_days[1] if len(parsed_days) > 1 else None
+
+    out = [["Date", "Participant", "Idx_Fut_Long", "Idx_Fut_Short", "Idx_Fut_Net", "Idx_Fut_Long_Pct", "Stk_Fut_Net", "Stk_Fut_Net_1D_Chg"]]
+    for p in ("FII", "DII", "PRO", "CLIENT"):
+        if p not in cur["rows"]:
+            continue
+        c = cur["rows"][p]
+        prev_stk_net = prev["rows"][p]["stk_net"] if (prev and p in prev["rows"]) else c["stk_net"]
+        out.append([
+            cur["date"], p, c["idx_long"], c["idx_short"], c["idx_net"],
+            c["idx_long_pct"], c["stk_net"], round(c["stk_net"] - prev_stk_net, 0)
+        ])
+
+    with open("data/latest_fii_macro.csv", "w", newline="", encoding="utf-8") as f:
+        csv.writer(f).writerows(out)
+    print(f"Saved FII Macro Strip for {cur['date']}")
+
+
+def download_cash_delivery(valid_dates):
+    target_dates = valid_dates[:20]  # newest first
+    by_symbol = {}  # sym -> list of (ymd, close, deliv_pct)
+
+    for dt in target_dates:
+        ymd = dt.strftime("%Y%m%d")
+        dmy = dt.strftime("%d%m%Y")
+        cache_path = f"data/deliv_history/deliv_{ymd}.csv"
+
+        csv_text = None
+        if os.path.exists(cache_path) and os.path.getsize(cache_path) > 500:
+            with open(cache_path, "r", encoding="utf-8", errors="replace") as f:
+                csv_text = f.read()
+        else:
+            url = f"https://nsearchives.nseindia.com/products/content/sec_bhavdata_full_{dmy}.csv"
+            raw = fetch_url(url)
+            if raw:
+                text = raw.decode("utf-8", errors="replace")
+                if "SYMBOL" in text[:300] and "DELIV_PER" in text[:300]:
+                    csv_text = text
+                    with open(cache_path, "w", encoding="utf-8") as f:
+                        f.write(csv_text)
+                    time.sleep(0.6)
+
+        if not csv_text:
+            continue
+
+        reader = csv.DictReader(io.StringIO(csv_text))
+        for r in reader:
+            cleaned = {k.strip(): (v.strip() if v else "") for k, v in r.items() if k}
+            if cleaned.get("SERIES") != "EQ":
+                continue
+            sym = cleaned.get("SYMBOL", "")
+            if not sym:
+                continue
+            try:
+                close = float(cleaned.get("CLOSE_PRICE", "0"))
+                dp = float(cleaned.get("DELIV_PER", "0"))
+            except ValueError:
+                continue
+            by_symbol.setdefault(sym, []).append((ymd, close, dp))
+
+    # Clean old cache files beyond 25
+    keep = {d.strftime("%Y%m%d") for d in valid_dates}
+    for fname in os.listdir("data/deliv_history"):
+        if fname.startswith("deliv_") and fname.endswith(".csv"):
+            if fname[6:14] not in keep:
+                try:
+                    os.remove(os.path.join("data/deliv_history", fname))
+                except OSError:
+                    pass
+
+    out = [["Symbol", "Cash_Close", "Deliv_Pct_1D", "Deliv_Pct_5D_Avg", "Deliv_Pct_20D_Avg", "Deliv_5D_vs_20D"]]
+    for sym in sorted(by_symbol.keys()):
+        pts = sorted(by_symbol[sym], key=lambda x: x[0], reverse=True)
+        latest_close = pts[0][1]
+        d1 = pts[0][2]
+        d5_vals = [x[2] for x in pts[:5]]
+        d20_vals = [x[2] for x in pts[:20]]
+        d5 = sum(d5_vals) / len(d5_vals) if d5_vals else 0
+        d20 = sum(d20_vals) / len(d20_vals) if d20_vals else 0
+        diff = d5 - d20
+        out.append([sym, round(latest_close, 2), round(d1, 2), round(d5, 2), round(d20, 2), round(diff, 2)])
+
+    with open("data/latest_delivery.csv", "w", newline="", encoding="utf-8") as f:
+        csv.writer(f).writerows(out)
+    print(f"Saved Cash Delivery % for {len(out)-1} EQ stocks")
+
+
+def download_upcoming_events():
+    today = datetime.now(IST).date()
+    end_dt = today + timedelta(days=10)
+    from_str = today.strftime("%d-%m-%Y")
+    to_str = end_dt.strftime("%d-%m-%Y")
+    out = [["Symbol", "Meeting_Date", "Days_Away", "Purpose"]]
+
+    try:
+        # Warm up session cookies on NSE filings page
+        session.get("https://www.nseindia.com/companies-listing/corporate-filings-board-meetings", timeout=15)
+        time.sleep(1.0)
+        api_url = f"https://www.nseindia.com/api/corporate-board-meetings?index=equities&from_date={from_str}&to_date={to_str}"
+        r = session.get(api_url, timeout=20)
+        if r.status_code == 200:
+            items = r.json()
+            seen = set()
+            for item in items:
+                sym = str(item.get("bm_symbol", "")).strip()
+                mdate_str = str(item.get("bm_date", "")).strip()
+                purpose = str(item.get("bm_purpose", "")).strip()
+                if not sym or not mdate_str:
+                    continue
+                try:
+                    mdt = datetime.strptime(mdate_str, "%d-%b-%Y").date()
+                    days_away = (mdt - today).days
+                except ValueError:
+                    continue
+                if 0 <= days_away <= 10 and (sym, mdate_str) not in seen:
+                    seen.add((sym, mdate_str))
+                    out.append([sym, mdt.strftime("%Y-%m-%d"), days_away, purpose[:80]])
+            print(f"Saved {len(out)-1} upcoming board meetings/events")
+        else:
+            print(f"NSE Board Meetings API returned {r.status_code}; writing empty events file.")
+    except Exception as e:
+        print(f"Events fetch skipped ({e}); writing empty events file.")
+
+    with open("data/latest_events.csv", "w", newline="", encoding="utf-8") as f:
+        csv.writer(f).writerows(out)
+
+
+if __name__ == "__main__":
+    dates = find_latest_and_history_fo(target_trading_days=25)
+    download_mwpl(dates)
+    download_fii_macro(dates)
+    download_cash_delivery(dates)
+    download_upcoming_events()
+    print("All daily NSE EOD feeds updated successfully.")
