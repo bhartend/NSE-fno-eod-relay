@@ -2,7 +2,8 @@ name: Fetch NSE F&O EOD Data
 
 on:
   schedule:
-    - cron: '45 14 * * 1-5' # 8:15 PM IST daily Mon-Fri
+    - cron: '45 15 * * 1-5' # 9:15 PM IST daily Mon-Fri
+    - cron: '45 16 * * 1-5' # 10:15 PM IST backup Mon-Fri
   workflow_dispatch:
 
 permissions:
@@ -18,7 +19,7 @@ jobs:
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
-          python-version: '3.11'
+          python-version: "3.11"
 
       - name: Install dependencies
         run: pip install requests
