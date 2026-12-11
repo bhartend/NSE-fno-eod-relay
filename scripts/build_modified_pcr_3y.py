@@ -1,162 +1,167 @@
-from __future__ import annotations
-
-from pathlib import Path
-from typing import Iterable, Optional
-import numpy as np
-import pandas as pd
+import csv
+import math
+import os
+from datetime import datetime
 
 
-def compute_band_pcr(
-    chain_df: pd.DataFrame,
-    spot_close: float,
-    dte: int,
-    trade_date: str,
-    symbol: str,
-) -> dict:
+def _parse_date(val):
+    s = str(val or "").strip()
+    if not s:
+        return None
+    for fmt in ("%Y%m%d", "%Y-%m-%d", "%d-%b-%Y", "%d/%m/%Y", "%d-%m-%Y"):
+        try:
+            return datetime.strptime(s[:11], fmt).date()
+        except ValueError:
+            continue
+    return None
+
+
+def compute_band_pcr_from_strikes(strike_rows, spot_close, dte, trade_date, symbol):
     """
-    Compute full-chain and +/-5% / +/-10% spot-band PCR from a single symbol's
-    active near-month option chain rows for a given trading date.
-
-    Expected columns in chain_df:
-      - strike (float): Option strike price (unadjusted INR on trade_date)
-      - call_oi (float): Call open interest
-      - put_oi (float): Put open interest
+    strike_rows: list of dicts with keys 'strike', 'call_oi', 'put_oi'
     """
-    if spot_close is None or spot_close <= 0 or chain_df.empty:
+    sym = str(symbol or "").strip().upper()
+    d_str = str(trade_date or "").strip()
+    spot_val = float(spot_close) if spot_close not in (None, "") else math.nan
+    dte_val = int(dte) if dte not in (None, "") else ""
+
+    if math.isnan(spot_val) or spot_val <= 0 or not strike_rows:
         return {
-            "Date": trade_date,
-            "Symbol": symbol,
-            "Spot": float(spot_close) if spot_close else np.nan,
-            "DTE": int(dte) if dte is not None else np.nan,
-            "PCR_All": np.nan,
-            "PCR_5pct": np.nan,
-            "PCR_10pct": np.nan,
-            "Band_OI_10pct": 0.0,
+            "Date": d_str,
+            "Symbol": sym,
+            "Spot": "" if math.isnan(spot_val) else round(spot_val, 2),
+            "DTE": dte_val,
+            "PCR_All": "",
+            "PCR_5pct": "",
+            "PCR_10pct": "",
+            "Band_OI_10pct": 0,
         }
 
-    strikes = pd.to_numeric(chain_df["strike"], errors="coerce")
-    call_oi = pd.to_numeric(chain_df["call_oi"], errors="coerce").fillna(0.0)
-    put_oi = pd.to_numeric(chain_df["put_oi"], errors="coerce").fillna(0.0)
+    lo5, hi5 = spot_val * 0.95, spot_val * 1.05
+    lo10, hi10 = spot_val * 0.90, spot_val * 1.10
 
-    valid = strikes.notna()
-    strikes = strikes[valid]
-    call_oi = call_oi[valid]
-    put_oi = put_oi[valid]
+    all_c = all_p = 0.0
+    c5 = p5 = 0.0
+    c10 = p10 = 0.0
 
-    def _ratio(mask: pd.Series) -> tuple[float, float, float]:
-        c_sum = float(call_oi[mask].sum())
-        p_sum = float(put_oi[mask].sum())
-        pcr = round(p_sum / c_sum, 4) if c_sum > 0 else np.nan
-        return pcr, c_sum, p_sum
+    for r in strike_rows:
+        try:
+            k = float(r.get("strike", 0))
+            coi = float(r.get("call_oi", 0) or 0)
+            poi = float(r.get("put_oi", 0) or 0)
+        except (TypeError, ValueError):
+            continue
+        if math.isnan(k) or k <= 0:
+            continue
+        if math.isnan(coi) or coi < 0:
+            coi = 0.0
+        if math.isnan(poi) or poi < 0:
+            poi = 0.0
 
-    all_mask = pd.Series(True, index=strikes.index)
-    m5_mask = (strikes >= spot_close * 0.95) & (strikes <= spot_close * 1.05)
-    m10_mask = (strikes >= spot_close * 0.90) & (strikes <= spot_close * 1.10)
+        all_c += coi
+        all_p += poi
+        if lo5 <= k <= hi5:
+            c5 += coi
+            p5 += poi
+        if lo10 <= k <= hi10:
+            c10 += coi
+            p10 += poi
 
-    pcr_all, _, _ = _ratio(all_mask)
-    pcr_5, _, _ = _ratio(m5_mask)
-    pcr_10, c10, p10 = _ratio(m10_mask)
+    pcr_all = round(all_p / all_c, 4) if all_c > 0 else ""
+    pcr_5 = round(p5 / c5, 4) if c5 > 0 else ""
+    pcr_10 = round(p10 / c10, 4) if c10 > 0 else ""
 
     return {
-        "Date": str(trade_date),
-        "Symbol": str(symbol).strip().upper(),
-        "Spot": round(float(spot_close), 2),
-        "DTE": int(dte) if dte is not None else np.nan,
+        "Date": d_str,
+        "Symbol": sym,
+        "Spot": round(spot_val, 2),
+        "DTE": dte_val,
         "PCR_All": pcr_all,
         "PCR_5pct": pcr_5,
         "PCR_10pct": pcr_10,
-        "Band_OI_10pct": round(c10 + p10, 0),
+        "Band_OI_10pct": int(round(c10 + p10)),
     }
 
 
-def filter_three_year_fno_universe(
-    history_df: pd.DataFrame,
-    lookback_days: int = 750,
-    min_active_days: int = 700,
-    explicit_symbols: Optional[Iterable[str]] = None,
-) -> tuple[pd.DataFrame, list[str]]:
-    """
-    Filter historical F&O records to stocks with at least `min_active_days`
-    across the most recent `lookback_days` (~3 years of NSE trading days).
-    """
-    if history_df.empty:
-        return history_df.copy(), []
-
-    df = history_df.copy()
-    df["Symbol"] = df["Symbol"].astype(str).str.strip().str.upper()
-    df["Date_dt"] = pd.to_datetime(df["Date"].astype(str), format="mixed", errors="coerce")
-    df = df.dropna(subset=["Date_dt"]).sort_values(["Date_dt", "Symbol"])
-
-    unique_dates = sorted(df["Date_dt"].unique())
-    window_dates = set(unique_dates[-lookback_days:])
-    win_df = df[df["Date_dt"].isin(window_dates)]
-
-    day_counts = win_df.groupby("Symbol")["Date_dt"].nunique()
-    eligible = sorted(day_counts[day_counts >= min_active_days].index.tolist())
-
-    if explicit_symbols is not None:
-        allow_set = {str(s).strip().upper() for s in explicit_symbols}
-        eligible = [s for s in eligible if s in allow_set]
-
-    filtered = win_df[win_df["Symbol"].isin(eligible)].drop(columns=["Date_dt"]).reset_index(drop=True)
-    return filtered, eligible
-
-
 def upsert_and_export_3y_history(
-    new_daily_rows: pd.DataFrame,
-    data_dir: str | Path = "data",
-    lookback_days: int = 750,
-    min_active_days: int = 700,
-    rolling_sheet_days: int = 60,
-) -> dict[str, Path]:
-    """
-    Append/upsert today's EOD Modified PCR rows into `data/fno_history_3y.csv`,
-    enforce the 3-year continuity filter (>= 700 days in last ~750 trading days),
-    and write `data/fno_history_60d_pcr.csv` and `data/latest_modified_pcr.csv`.
-    """
-    out_dir = Path(data_dir)
-    out_dir.mkdir(parents=True, exist_ok=True)
-    full_3y_path = out_dir / "fno_history_3y.csv"
-    roll_60d_path = out_dir / "fno_history_60d_pcr.csv"
-    latest_path = out_dir / "latest_modified_pcr.csv"
+    new_daily_rows,
+    data_dir="data",
+    lookback_days=750,
+    min_active_days=700,
+    rolling_sheet_days=60,
+):
+    os.makedirs(data_dir, exist_ok=True)
+    full_3y_path = os.path.join(data_dir, "fno_history_3y.csv")
+    roll_60d_path = os.path.join(data_dir, "fno_history_60d_pcr.csv")
+    latest_path = os.path.join(data_dir, "latest_modified_pcr.csv")
 
     cols = ["Date", "Symbol", "Spot", "DTE", "PCR_All", "PCR_5pct", "PCR_10pct", "Band_OI_10pct"]
-    incoming = new_daily_rows[cols].copy()
-    incoming["Date"] = incoming["Date"].astype(str).str.strip()
-    incoming["Symbol"] = incoming["Symbol"].astype(str).str.strip().str.upper()
+    records_by_key = {}
 
-    if full_3y_path.exists():
-        existing = pd.read_csv(full_3y_path, dtype={"Date": str, "Symbol": str})
-        combined = pd.concat([existing, incoming], ignore_index=True)
+    if os.path.exists(full_3y_path) and os.path.getsize(full_3y_path) > 0:
+        with open(full_3y_path, "r", encoding="utf-8", errors="replace", newline="") as f:
+            for row in csv.DictReader(f):
+                d = str(row.get("Date", "") or "").strip()
+                s = str(row.get("Symbol", "") or "").strip().upper()
+                if d and s:
+                    records_by_key[(d, s)] = {c: str(row.get(c, "") or "").strip() for c in cols}
+
+    for r in new_daily_rows:
+        d = str(r.get("Date", "") or "").strip()
+        s = str(r.get("Symbol", "") or "").strip().upper()
+        if d and s:
+            records_by_key[(d, s)] = {c: "" if r.get(c) is None else str(r.get(c)) for c in cols}
+
+    all_rows = list(records_by_key.values())
+    all_dates = sorted({
+        _parse_date(rec["Date"]) for rec in all_rows if _parse_date(rec["Date"]) is not None
+    })
+    window_dates = set(all_dates[-lookback_days:])
+
+    win_rows = [
+        rec for rec in all_rows
+        if _parse_date(rec["Date"]) in window_dates
+    ]
+
+    sym_days = {}
+    for rec in win_rows:
+        dt_obj = _parse_date(rec["Date"])
+        if dt_obj is not None:
+            sym_days.setdefault(rec["Symbol"], set()).add(dt_obj)
+
+    eligible_syms = {sym for sym, dset in sym_days.items() if len(dset) >= min_active_days}
+
+    max_days_seen = max((len(dset) for dset in sym_days.values()), default=0)
+    if max_days_seen >= min_active_days:
+        filtered_3y = [rec for rec in win_rows if rec["Symbol"] in eligible_syms]
     else:
-        combined = incoming
+        filtered_3y = win_rows
 
-    combined = combined.drop_duplicates(subset=["Date", "Symbol"], keep="last")
-    filtered_3y, eligible_syms = filter_three_year_fno_universe(
-        combined,
-        lookback_days=lookback_days,
-        min_active_days=min_active_days,
-    )
+    filtered_3y.sort(key=lambda x: (str(_parse_date(x["Date"]) or x["Date"]), x["Symbol"]))
 
-    filtered_3y.to_csv(full_3y_path, index=False)
+    with open(full_3y_path, "w", encoding="utf-8", newline="") as f:
+        writer = csv.DictWriter(f, fieldnames=cols)
+        writer.writeheader()
+        writer.writerows(filtered_3y)
 
-    # 60-trading-day slice for fast Google Sheet / terminal chart loading
-    filtered_3y["_dt"] = pd.to_datetime(filtered_3y["Date"], format="mixed", errors="coerce")
-    recent_dates = sorted(filtered_3y["_dt"].dropna().unique())[-rolling_sheet_days:]
-    roll_60d = filtered_3y[filtered_3y["_dt"].isin(recent_dates)].drop(columns=["_dt"]).reset_index(drop=True)
-    roll_60d.to_csv(roll_60d_path, index=False)
+    recent_60_dates = set(all_dates[-rolling_sheet_days:])
+    roll_60d = [rec for rec in filtered_3y if _parse_date(rec["Date"]) in recent_60_dates]
+    with open(roll_60d_path, "w", encoding="utf-8", newline="") as f:
+        writer = csv.DictWriter(f, fieldnames=cols)
+        writer.writeheader()
+        writer.writerows(roll_60d)
 
-    latest_date = max(recent_dates) if recent_dates else None
-    latest_df = (
-        filtered_3y[filtered_3y["_dt"] == latest_date].drop(columns=["_dt"]).sort_values("Symbol").reset_index(drop=True)
-        if latest_date is not None
-        else pd.DataFrame(columns=cols)
-    )
-    latest_df.to_csv(latest_path, index=False)
+    latest_dt = max(all_dates) if all_dates else None
+    latest_rows = [rec for rec in filtered_3y if _parse_date(rec["Date"]) == latest_dt] if latest_dt else []
+    latest_rows.sort(key=lambda x: x["Symbol"])
+    with open(latest_path, "w", encoding="utf-8", newline="") as f:
+        writer = csv.DictWriter(f, fieldnames=cols)
+        writer.writeheader()
+        writer.writerows(latest_rows)
 
     return {
         "history_3y": full_3y_path,
         "history_60d": roll_60d_path,
         "latest": latest_path,
-        "eligible_count": len(eligible_syms),  # type: ignore[dict-item]
+        "eligible_count": len(eligible_syms),
     }
