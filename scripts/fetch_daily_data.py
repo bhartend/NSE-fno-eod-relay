@@ -5,11 +5,10 @@ import sys
 import time
 import zipfile
 from datetime import datetime, timedelta, timezone
-import pandas as pd
 import requests
 
 sys.path.append(os.path.dirname(os.path.abspath(__file__)))
-from build_modified_pcr_3y import compute_band_pcr, upsert_and_export_3y_history
+from build_modified_pcr_3y import compute_band_pcr_from_strikes, upsert_and_export_3y_history
 
 IST = timezone(timedelta(hours=5, minutes=30))
 HEADERS = {
@@ -216,9 +215,8 @@ def extract_modified_pcr_rows_from_bhavcopy(csv_text, dt):
             else:
                 by_strike[k]["put_oi"] += r["oi"]
 
-        chain_df = pd.DataFrame(list(by_strike.values()))
-        row = compute_band_pcr(
-            chain_df=chain_df,
+        row = compute_band_pcr_from_strikes(
+            strike_rows=list(by_strike.values()),
             spot_close=spot_close,
             dte=dte,
             trade_date=ymd,
@@ -249,9 +247,8 @@ def update_modified_pcr_history(valid_dates):
         print("Warning: No option chain rows found to update Modified PCR history.")
         return
 
-    new_df = pd.DataFrame(collected_rows)
     res = upsert_and_export_3y_history(
-        new_daily_rows=new_df,
+        new_daily_rows=collected_rows,
         data_dir="data",
         lookback_days=750,
         min_active_days=700,
@@ -259,7 +256,7 @@ def update_modified_pcr_history(valid_dates):
     )
     print(
         f"Updated Modified PCR files (eligible 3Y F&O symbols: {res['eligible_count']}): "
-        f"{res['history_3y'].name}, {res['history_60d'].name}, {res['latest'].name}"
+        f"{res['history_3y']}, {res['history_60d']}, {res['latest']}"
     )
 
 
