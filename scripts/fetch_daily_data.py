@@ -62,10 +62,9 @@ def find_latest_and_history_fo(target_trading_days=25):
     latest_csv = None
     latest_ymd = None
 
-    # Walk backward up to 60 calendar days to collect 25 valid trading days
     for offset in range(0, 60):
         dt = now_ist - timedelta(days=offset)
-        if dt.weekday() >= 5:  # Skip Sat/Sun
+        if dt.weekday() >= 5:
             continue
         ymd = dt.strftime("%Y%m%d")
         hist_path = f"data/history/fo_{ymd}.csv"
@@ -99,7 +98,6 @@ def find_latest_and_history_fo(target_trading_days=25):
     with open("data/last_updated.txt", "w", encoding="utf-8") as f:
         f.write(latest_ymd)
 
-    # Keep only the latest 25 files in data/history and write index
     valid_ymds = sorted([d.strftime("%Y%m%d") for d in valid_dates])
     keep_set = set(valid_ymds)
     for fname in os.listdir("data/history"):
@@ -114,7 +112,7 @@ def find_latest_and_history_fo(target_trading_days=25):
     with open("data/history/available_dates.txt", "w", encoding="utf-8") as f:
         f.write("\n".join(valid_ymds) + "\n")
 
-    return valid_dates  # newest first
+    return valid_dates
 
 
 def _pick_col(col_map, candidates):
@@ -328,7 +326,6 @@ def download_mwpl(valid_dates):
                 latest_saved = True
             time.sleep(0.6)
 
-    # Keep only the latest 25 MWPL files in data/history
     for fname in os.listdir("data/history"):
         if fname.startswith("mwpl_") and fname.endswith(".csv"):
             fymd = fname[5:13]
@@ -352,7 +349,6 @@ def download_fii_macro(valid_dates):
             continue
         text = raw.decode("utf-8", errors="replace")
         lines = [ln for ln in text.splitlines() if ln.strip()]
-        # Find header line starting with Client Type
         start_idx = next((i for i, ln in enumerate(lines) if "Client Type" in ln), None)
         if start_idx is None:
             continue
@@ -409,8 +405,8 @@ def download_fii_macro(valid_dates):
 
 
 def download_cash_delivery(valid_dates):
-    target_dates = valid_dates[:20]  # newest first
-    by_symbol = {}  # sym -> list of (ymd, close, deliv_pct)
+    target_dates = valid_dates[:20]
+    by_symbol = {}
 
     for dt in target_dates:
         ymd = dt.strftime("%Y%m%d")
@@ -450,7 +446,6 @@ def download_cash_delivery(valid_dates):
                 continue
             by_symbol.setdefault(sym, []).append((ymd, close, dp))
 
-    # Clean old cache files beyond 25
     keep = {d.strftime("%Y%m%d") for d in valid_dates}
     for fname in os.listdir("data/deliv_history"):
         if fname.startswith("deliv_") and fname.endswith(".csv"):
@@ -485,7 +480,6 @@ def download_upcoming_events():
     out = [["Symbol", "Meeting_Date", "Days_Away", "Purpose"]]
 
     try:
-        # Warm up session cookies on NSE filings page
         session.get("https://www.nseindia.com/companies-listing/corporate-filings-board-meetings", timeout=15)
         time.sleep(1.0)
         api_url = f"https://www.nseindia.com/api/corporate-board-meetings?index=equities&from_date={from_str}&to_date={to_str}"
@@ -506,4 +500,22 @@ def download_upcoming_events():
                     continue
                 if 0 <= days_away <= 10 and (sym, mdate_str) not in seen:
                     seen.add((sym, mdate_str))
-                    out
+                    out.append([sym, mdt.strftime("%Y-%m-%d"), days_away, purpose[:80]])
+            print(f"Saved {len(out)-1} upcoming board meetings/events")
+        else:
+            print(f"NSE Board Meetings API returned {r.status_code}; writing empty events file.")
+    except Exception as e:
+        print(f"Events fetch skipped ({e}); writing empty events file.")
+
+    with open("data/latest_events.csv", "w", newline="", encoding="utf-8") as f:
+        csv.writer(f).writerows(out)
+
+
+if __name__ == "__main__":
+    dates = find_latest_and_history_fo(target_trading_days=25)
+    update_modified_pcr_history(dates)
+    download_mwpl(dates)
+    download_fii_macro(dates)
+    download_cash_delivery(dates)
+    download_upcoming_events()
+    print("All daily NSE EOD feeds updated successfully.")
