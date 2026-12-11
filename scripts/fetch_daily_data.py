@@ -1,10 +1,15 @@
 import csv
 import io
 import os
+import sys
 import time
 import zipfile
 from datetime import datetime, timedelta, timezone
+import pandas as pd
 import requests
+
+sys.path.append(os.path.dirname(os.path.abspath(__file__)))
+from build_modified_pcr_3y import compute_band_pcr, upsert_and_export_3y_history
 
 IST = timezone(timedelta(hours=5, minutes=30))
 HEADERS = {
@@ -110,6 +115,154 @@ def find_latest_and_history_fo(target_trading_days=25):
         f.write("\n".join(valid_ymds) + "\n")
 
     return valid_dates  # newest first
+
+
+def _pick_col(col_map, candidates):
+    for c in candidates:
+        if c.lower() in col_map:
+            return col_map[c.lower()]
+    return None
+
+
+def _parse_date_flexible(val):
+    s = str(val or "").strip()
+    if not s:
+        return None
+    for fmt in ("%Y-%m-%d", "%Y%m%d", "%d-%b-%Y", "%d/%m/%Y", "%d-%m-%Y"):
+        try:
+            return datetime.strptime(s[:11], fmt).date()
+        except ValueError:
+            continue
+    return None
+
+
+def extract_modified_pcr_rows_from_bhavcopy(csv_text, dt):
+    ymd = dt.strftime("%Y%m%d")
+    if not csv_text or len(csv_text) < 200:
+        return []
+
+    reader = csv.DictReader(io.StringIO(csv_text))
+    if not reader.fieldnames:
+        return []
+
+    col_map = {h.strip().lower(): h for h in reader.fieldnames if h}
+    inst_col = _pick_col(col_map, ["FinInstrmTp", "INSTRUMENT", "InstrmTp"])
+    sym_col = _pick_col(col_map, ["TckrSymb", "SYMBOL", "Symb"])
+    exp_col = _pick_col(col_map, ["XpryDt", "EXPIRY_DT", "ExpiryDt"])
+    strk_col = _pick_col(col_map, ["StrkPric", "STRIKE_PR", "StrikePric"])
+    opt_col = _pick_col(col_map, ["OptnTp", "OPTION_TYP", "OptTp"])
+    oi_col = _pick_col(col_map, ["OpnIntrst", "OPEN_INT", "OI"])
+    und_col = _pick_col(col_map, ["UndrlygPric", "UNDERLYING_VALUE", "SttlmPric", "ClsPric"])
+
+    if not all([sym_col, exp_col, strk_col, opt_col, oi_col]):
+        return []
+
+    grouped = {}
+    for raw_row in reader:
+        inst = str(raw_row.get(inst_col, "") or "").strip().upper() if inst_col else "OPTSTK"
+        if inst and inst not in ("OPTSTK", "STO", "OPT"):
+            continue
+
+        sym = str(raw_row.get(sym_col, "") or "").strip().upper()
+        opt_tp = str(raw_row.get(opt_col, "") or "").strip().upper()
+        if not sym or opt_tp not in ("CE", "PE", "C", "P"):
+            continue
+
+        exp_dt = _parse_date_flexible(raw_row.get(exp_col))
+        if exp_dt is None or exp_dt < dt:
+            continue
+
+        try:
+            strike = float(str(raw_row.get(strk_col, "0")).replace(",", "").strip())
+            oi = float(str(raw_row.get(oi_col, "0")).replace(",", "").strip())
+        except ValueError:
+            continue
+
+        spot_val = None
+        if und_col:
+            try:
+                sv = float(str(raw_row.get(und_col, "0")).replace(",", "").strip())
+                if sv > 0:
+                    spot_val = sv
+            except ValueError:
+                pass
+
+        grouped.setdefault(sym, []).append({
+            "exp_dt": exp_dt,
+            "strike": strike,
+            "opt_tp": "CE" if opt_tp in ("CE", "C") else "PE",
+            "oi": max(0.0, oi),
+            "spot": spot_val,
+        })
+
+    out_rows = []
+    for sym, recs in grouped.items():
+        nearest_exp = min(r["exp_dt"] for r in recs)
+        near_recs = [r for r in recs if r["exp_dt"] == nearest_exp]
+        spots = [r["spot"] for r in near_recs if r["spot"] and r["spot"] > 0]
+        if not spots:
+            spots = [r["spot"] for r in recs if r["spot"] and r["spot"] > 0]
+        if not spots:
+            continue
+
+        spot_close = spots[0]
+        dte = (nearest_exp - dt).days
+
+        by_strike = {}
+        for r in near_recs:
+            k = r["strike"]
+            if k not in by_strike:
+                by_strike[k] = {"strike": k, "call_oi": 0.0, "put_oi": 0.0}
+            if r["opt_tp"] == "CE":
+                by_strike[k]["call_oi"] += r["oi"]
+            else:
+                by_strike[k]["put_oi"] += r["oi"]
+
+        chain_df = pd.DataFrame(list(by_strike.values()))
+        row = compute_band_pcr(
+            chain_df=chain_df,
+            spot_close=spot_close,
+            dte=dte,
+            trade_date=ymd,
+            symbol=sym,
+        )
+        out_rows.append(row)
+
+    return out_rows
+
+
+def update_modified_pcr_history(valid_dates):
+    collected_rows = []
+    for dt in valid_dates:
+        ymd = dt.strftime("%Y%m%d")
+        hist_path = f"data/history/fo_{ymd}.csv"
+        csv_text = None
+        if os.path.exists(hist_path) and os.path.getsize(hist_path) > 1000:
+            with open(hist_path, "r", encoding="utf-8", errors="replace") as f:
+                csv_text = f.read()
+        elif ymd == datetime.now(IST).strftime("%Y%m%d") and os.path.exists("data/latest_fo_bhavcopy.csv"):
+            with open("data/latest_fo_bhavcopy.csv", "r", encoding="utf-8", errors="replace") as f:
+                csv_text = f.read()
+
+        if csv_text:
+            collected_rows.extend(extract_modified_pcr_rows_from_bhavcopy(csv_text, dt))
+
+    if not collected_rows:
+        print("Warning: No option chain rows found to update Modified PCR history.")
+        return
+
+    new_df = pd.DataFrame(collected_rows)
+    res = upsert_and_export_3y_history(
+        new_daily_rows=new_df,
+        data_dir="data",
+        lookback_days=750,
+        min_active_days=700,
+        rolling_sheet_days=60,
+    )
+    print(
+        f"Updated Modified PCR files (eligible 3Y F&O symbols: {res['eligible_count']}): "
+        f"{res['history_3y'].name}, {res['history_60d'].name}, {res['latest'].name}"
+    )
 
 
 def download_mwpl(valid_dates):
@@ -353,21 +506,4 @@ def download_upcoming_events():
                     continue
                 if 0 <= days_away <= 10 and (sym, mdate_str) not in seen:
                     seen.add((sym, mdate_str))
-                    out.append([sym, mdt.strftime("%Y-%m-%d"), days_away, purpose[:80]])
-            print(f"Saved {len(out)-1} upcoming board meetings/events")
-        else:
-            print(f"NSE Board Meetings API returned {r.status_code}; writing empty events file.")
-    except Exception as e:
-        print(f"Events fetch skipped ({e}); writing empty events file.")
-
-    with open("data/latest_events.csv", "w", newline="", encoding="utf-8") as f:
-        csv.writer(f).writerows(out)
-
-
-if __name__ == "__main__":
-    dates = find_latest_and_history_fo(target_trading_days=25)
-    download_mwpl(dates)
-    download_fii_macro(dates)
-    download_cash_delivery(dates)
-    download_upcoming_events()
-    print("All daily NSE EOD feeds updated successfully.")
+                    out
