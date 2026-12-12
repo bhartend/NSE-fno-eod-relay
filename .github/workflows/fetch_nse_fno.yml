@@ -15,6 +15,8 @@ jobs:
     steps:
       - name: Checkout repo
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Set up Python
         uses: actions/setup-python@v5
@@ -32,5 +34,10 @@ jobs:
           git config --local user.email "github-actions[bot]@users.noreply.github.com"
           git config --local user.name "github-actions[bot]"
           git add data/
-          git diff --quiet && git diff --staged --quiet || git commit -m "Update NSE F&O EOD, MWPL, FII, Delivery & 25D History"
-          git push
+          if git diff --quiet && git diff --staged --quiet; then
+            echo "No data changes to commit."
+          else
+            git commit -m "Update NSE F&O EOD, 55D OTM PCR, 20D Strike Snapshots & Feeds"
+            git pull --rebase origin main || true
+            git push
+          fi
