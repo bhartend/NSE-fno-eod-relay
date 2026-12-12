@@ -2,7 +2,6 @@ import csv
 import json
 import math
 import os
-from datetime import datetime
 
 
 def _clamp(val, lo, hi):
@@ -30,10 +29,6 @@ def _percentile_rank(series_vals, current_val):
         return 1.0 if current_val >= clean[0] else 0.0
     leq = sum(1 for v in clean if v <= current_val)
     return _clamp(leq / len(clean), 0.0, 1.0)
-
-
-def _norm_cdf(z):
-    return 0.5 * (1.0 + math.erf(z / math.sqrt(2.0)))
 
 
 def _ramp_reward(z):
@@ -108,15 +103,8 @@ def compute_gaussian_otm_pcr(
         c_oi = float(r.get("call_oi", 0.0) or 0.0)
         p_oi = float(r.get("put_oi", 0.0) or 0.0)
 
-        if "call_shares" in r and r["call_shares"] is not None:
-            c_sh = max(0.0, float(r["call_shares"]))
-        else:
-            c_sh = max(0.0, c_oi * lot)
-
-        if "put_shares" in r and r["put_shares"] is not None:
-            p_sh = max(0.0, float(r["put_shares"]))
-        else:
-            p_sh = max(0.0, p_oi * lot)
+        c_sh = max(0.0, float(r["call_shares"])) if ("call_shares" in r and r["call_shares"] is not None) else max(0.0, c_oi * lot)
+        p_sh = max(0.0, float(r["put_shares"])) if ("put_shares" in r and r["put_shares"] is not None) else max(0.0, p_oi * lot)
 
         z_k = math.log(k / spot) / vol_21d
         w_k = math.exp(-0.5 * (z_k ** 2))
@@ -168,18 +156,6 @@ def compute_capital_commitment_block2(
     risk_free_rate=0.065,
     div_yield=0.012,
 ):
-    """
-    Block 2: Capital Commitment (0-100 scale around neutral 50)
-    - F_t: total futures OI in shares across Near + Next + Far
-    - g_h = ln(F_t / F_{t-h}), r_h = ln(S_t / S_{t-h}) for h in (1, 5, 20)
-    - Stock-relative z-scores from prior 55 trading days (excluding today)
-    - Comp A (0-90): Level (0-30) + Growth (0-60)
-    - Comp B (0-10): Neutral 5 outside DTE <= 7; inside DTE <= 7 rollover %ile + fair-carry basis z
-    - Comp C (0 to -35): OI contraction penalty P (up to 25) + price-down regime R (up to 10 when |Z5| > 0.5)
-    - MWPL handling: 80-95% watch linear taper; >= 95% ban (growth=0, P=0, flag BAN)
-    - Liquidity damper: Liq = Active_OTM_Notional / prior_55D_median; lambda = min(1, Liq / 0.20)
-    - Block2 = 50 + lambda * (Raw - 50)
-    """
     hist = sorted(
         [r for r in (prior_55d_records or []) if r.get("fut_shares", 0) > 0 and r.get("spot", 0) > 0],
         key=lambda x: str(x.get("date", "")),
@@ -211,7 +187,6 @@ def compute_capital_commitment_block2(
             "Ban_Flag": "BAN" if mwpl >= 95.0 else ("WATCH" if mwpl >= 80.0 else "NORMAL"),
         }
 
-    # Build chronological series of prior log levels and prior log returns
     f_series = [float(r["fut_shares"]) for r in hist]
     s_series = [float(r["spot"]) for r in hist]
 
@@ -226,9 +201,8 @@ def compute_capital_commitment_block2(
     g5_hist = _hist_log_changes(f_series, 5)
     g20_hist = _hist_log_changes(f_series, 20)
 
-    r5_hist = _hist_log_changes(s_series, 5)
-    r20_hist = _hist_log_changes(s_series, 20)
     r1_hist = _hist_log_changes(s_series, 1)
+    r20_hist = _hist_log_changes(s_series, 20)
 
     def _z_for_horizon(cur_val, prev_val, hist_changes):
         if not prev_val or prev_val <= 0 or cur_val <= 0:
@@ -251,13 +225,9 @@ def compute_capital_commitment_block2(
     z20 = _z_for_horizon(f_t, f_prev20, g20_hist)
 
     sigma_d = _stdev(r1_hist, ddof=1) if len(r1_hist) >= 4 else (_stdev(r20_hist, ddof=1) / math.sqrt(20.0) if r20_hist else 0.015)
-    zr5 = (math.log(s_t / s_prev5) / (sigma_d * math.sqrt(5.0))) if (s_prev5 > 0 and sigma_d > 1e-6) else 0.0
-    zr20 = (math.log(s_t / s_prev20) / (sigma_d * math.sqrt(20.0))) if (s_prev20 > 0 and sigma_d > 1e-6) else 0.0
+    zr5 = _clamp((math.log(s_t / s_prev5) / (sigma_d * math.sqrt(5.0))) if (s_prev5 > 0 and sigma_d > 1e-6) else 0.0, -5.0, 5.0)
+    zr20 = _clamp((math.log(s_t / s_prev20) / (sigma_d * math.sqrt(20.0))) if (s_prev20 > 0 and sigma_d > 1e-6) else 0.0, -5.0, 5.0)
 
-    zr5 = _clamp(zr5, -5.0, 5.0)
-    zr20 = _clamp(zr20, -5.0, 5.0)
-
-    # Component A (0-90): Level (0-30) + Growth (0-60)
     ln_f_hist = [math.log(v) for v in f_series if v > 0]
     lvl_pctile = _percentile_rank(ln_f_hist, math.log(f_t))
     comp_a_level = 30.0 * lvl_pctile
@@ -275,11 +245,10 @@ def compute_capital_commitment_block2(
     else:
         comp_a_growth = growth_raw
 
-    # Component B (0-10): Carry
     if dte_val > 7:
         comp_b_carry = 5.0
     else:
-        roll_pct = (_clamp(float(next_fut_shares or 0.0) / f_t, 0.0, 1.0)) if f_t > 0 else 0.0
+        roll_pct = _clamp(float(next_fut_shares or 0.0) / f_t, 0.0, 1.0) if f_t > 0 else 0.0
         same_phase_rolls = [
             float(r.get("roll_pct", 0.0) or 0.0)
             for r in hist
@@ -302,7 +271,6 @@ def compute_capital_commitment_block2(
         z_eb = _clamp((excess_basis - _mean(prior_excess)) / eb_sd, -3.0, 3.0) if eb_sd > 1e-6 else 0.0
         comp_b_carry = 5.0 * roll_pctile + 5.0 * _clamp(z_eb / 2.0, 0.0, 1.0)
 
-    # Component C (0 to -35): Penalty P (0-25) + R (0-10)
     if ban_flag == "BAN":
         pen_p = 0.0
         pen_r = 0.0
@@ -312,7 +280,6 @@ def compute_capital_commitment_block2(
 
     raw_score = _clamp(comp_a_level + comp_a_growth + comp_b_carry - pen_p - pen_r, 0.0, 100.0)
 
-    # Liquidity damper (lambda = min(1, Liq / 0.20))
     otm_notional = max(0.0, float(active_otm_notional_today or 0.0))
     prior_notionals = [float(x) for x in (prior_55d_otm_notionals or []) if x is not None and float(x) > 0]
     if prior_notionals:
@@ -348,15 +315,10 @@ def compute_capital_commitment_block2(
 
 
 def combine_block1_and_block2(block1_pcr_score, block2_score, penalty_p, zr_20d=0.0, iv_skew_pct=0.0):
-    """
-    Orients Block 1 by price & IV skew confirmation before blending 50/50,
-    and caps Combined at 60 whenever OI contraction penalty P >= 10.
-    """
     b1 = float(block1_pcr_score if block1_pcr_score is not None else 50.0)
     b2 = float(block2_score if block2_score is not None else 50.0)
     p_val = float(penalty_p or 0.0)
 
-    # Orient Block 1 toward bullish sponsorship when price/skew confirm vs bearish hedging
     bearish_hedge = (float(zr_20d or 0.0) < -0.5) and (float(iv_skew_pct or 0.0) < -0.15)
     oriented_b1 = (100.0 - b1) if bearish_hedge else b1
 
