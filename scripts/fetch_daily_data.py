@@ -10,7 +10,10 @@ import requests
 sys.path.append(os.path.dirname(os.path.abspath(__file__)))
 from build_modified_pcr_3y import (
     compute_capital_commitment_block2,
+    compute_daily_composite_scores,
     compute_gaussian_otm_pcr,
+    compute_option_walls_skew_block3,
+    compute_shared_volatilities,
     upsert_and_export_3y_history,
 )
 from backfill_modified_pcr_3y import write_rolling_strike_snapshots
@@ -143,8 +146,8 @@ def _parse_date_flexible(val):
 
 def _load_prior_histories(data_dir="data"):
     """
-    Loads prior Spot closes and prior Futures/OTM history from fno_history_3y.csv
-    and historical MWPL CSVs so Block 1 & Block 2 use stock-relative lookbacks.
+    Loads prior Spot closes, prior Futures/OTM/Block3 history from fno_history_3y.csv,
+    and historical MWPL CSVs.
     """
     spot_by_sym = {}
     fut_by_sym = {}
@@ -189,10 +192,18 @@ def _load_prior_histories(data_dir="data"):
                     otm_sh = float(row.get("Active_OTM_Shares", "") or 0.0)
                 except ValueError:
                     otm_sh = 0.0
+                try:
+                    pw_k = float(row.get("Put_Wall_K", "") or 0.0)
+                except ValueError:
+                    pw_k = 0.0
+                try:
+                    cw_k = float(row.get("Call_Wall_K", "") or 0.0)
+                except ValueError:
+                    cw_k = 0.0
 
                 if sp > 0:
                     spot_by_sym.setdefault(sym, []).append((dt, sp))
-                if f_sh > 0 and sp > 0:
+                if sp > 0:
                     fut_by_sym.setdefault(sym, []).append({
                         "date": dt,
                         "fut_shares": f_sh,
@@ -201,6 +212,14 @@ def _load_prior_histories(data_dir="data"):
                         "roll_pct": 0.0,
                         "near_close": sp,
                         "otm_notional": otm_sh * sp,
+                        "put_wall_k": pw_k,
+                        "call_wall_k": cw_k,
+                        "put_wall_share": None,
+                        "call_wall_share": None,
+                        "g5_put_wall": None,
+                        "g5_call_wall": None,
+                        "skew_diff": None,
+                        "atm_iv": None,
                     })
 
     for sym in spot_by_sym:
@@ -211,25 +230,13 @@ def _load_prior_histories(data_dir="data"):
     return spot_by_sym, fut_by_sym, mwpl_by_date_sym
 
 
-def extract_modified_pcr_rows_from_bhavcopy(
-    csv_text,
-    dt,
-    prior_spots_by_sym=None,
-    prior_fut_hist_by_sym=None,
-    mwpl_by_date_sym=None,
-):
-    """
-    Extracts Near + Next month OTM Gaussian-weighted PCR rows, Block 2 Capital
-    Commitment metrics (across Near + Next + Far futures shares), and 20D OTM
-    strike snapshots for a single Bhavcopy trading date `dt`.
-    """
+def _parse_bhav_grouped(csv_text, dt):
     ymd = dt.strftime("%Y%m%d")
     if not csv_text or len(csv_text) < 200:
-        return {"rows": [], "snapshots": []}
-
+        return {}
     reader = csv.DictReader(io.StringIO(csv_text))
     if not reader.fieldnames:
-        return {"rows": [], "snapshots": []}
+        return {}
 
     col_map = {h.strip().lower(): h for h in reader.fieldnames if h}
     inst_col = _pick_col(col_map, ["FinInstrmTp", "INSTRUMENT", "InstrmTp"])
@@ -243,7 +250,7 @@ def extract_modified_pcr_rows_from_bhavcopy(
     cls_col = _pick_col(col_map, ["ClsPric", "SETTLE_PR", "SttlmPric"])
 
     if not all([sym_col, exp_col, strk_col, opt_col, oi_col]):
-        return {"rows": [], "snapshots": []}
+        return {}
 
     grouped = {}
     for raw_row in reader:
@@ -284,18 +291,18 @@ def extract_modified_pcr_rows_from_bhavcopy(
             except ValueError:
                 pass
 
-        fut_close = 0.0
+        settle_close = 0.0
         if cls_col:
             try:
-                fut_close = float(str(raw_row.get(cls_col, "0")).replace(",", "").strip())
+                settle_close = float(str(raw_row.get(cls_col, "0")).replace(",", "").strip())
             except ValueError:
-                fut_close = 0.0
+                settle_close = 0.0
 
         sym_bucket = grouped.setdefault(sym, {"futs": [], "opts": []})
         if is_fut:
             sym_bucket["futs"].append({
                 "exp_dt": exp_dt,
-                "close": fut_close,
+                "close": settle_close,
                 "oi": max(0.0, oi),
                 "lot_size": lot_val,
                 "spot": spot_val,
@@ -312,16 +319,40 @@ def extract_modified_pcr_rows_from_bhavcopy(
                 "exp_dt": exp_dt,
                 "strike": strike,
                 "opt_tp": "CE" if opt_tp in ("CE", "C") else "PE",
+                "close": settle_close,
                 "oi": max(0.0, oi),
                 "lot_size": lot_val,
                 "spot": spot_val,
             })
 
-    out_rows = []
-    out_snaps = []
+    return grouped
+
+
+def extract_modified_pcr_rows_from_bhavcopy(
+    csv_text,
+    dt,
+    prior_spots_by_sym=None,
+    prior_fut_hist_by_sym=None,
+    mwpl_by_date_sym=None,
+    prev_5d_grouped=None,
+):
+    """
+    Extracts Block 1 (Gaussian OTM PCR), Block 2 (Capital Commitment across
+    Near+Next+Far futures shares), Block 3 (Option Walls, Headroom & Skew),
+    and daily Composite scores for trading date `dt`.
+    """
+    ymd = dt.strftime("%Y%m%d")
+    grouped = _parse_bhav_grouped(csv_text, dt)
+    if not grouped:
+        return {"rows": [], "snapshots": []}
+
     spot_hist_map = prior_spots_by_sym or {}
     fut_hist_map = prior_fut_hist_by_sym or {}
     mwpl_map = mwpl_by_date_sym or {}
+    prev5_map = prev_5d_grouped or {}
+
+    today_spots = {}
+    sym_prep = {}
 
     for sym, recs in grouped.items():
         opt_recs = recs.get("opts", [])
@@ -333,7 +364,7 @@ def extract_modified_pcr_rows_from_bhavcopy(
         if not expiries:
             continue
         nearest_exp = expiries[0]
-        active_exps = set(expiries[:2])  # Near + Next option expiries
+        active_exps = set(expiries[:2])
         active_recs = [r for r in opt_recs if r["exp_dt"] in active_exps]
 
         spots = [r["spot"] for r in active_recs if r["spot"] and r["spot"] > 0]
@@ -343,6 +374,7 @@ def extract_modified_pcr_rows_from_bhavcopy(
             continue
 
         spot_close = spots[0]
+        today_spots[sym] = spot_close
         dte = (nearest_exp - dt).days
 
         lot_candidates = [r["lot_size"] for r in active_recs if r["lot_size"] and r["lot_size"] > 1]
@@ -351,33 +383,74 @@ def extract_modified_pcr_rows_from_bhavcopy(
         default_lot = lot_candidates[0] if lot_candidates else 1.0
 
         by_strike = {}
+        near_opts_list = []
+        next_opts_list = []
+        next_exp = expiries[1] if len(expiries) >= 2 else None
+
         for r in active_recs:
             k = r["strike"]
+            lot_eff = r["lot_size"] if r["lot_size"] > 0 else default_lot
             if k not in by_strike:
                 by_strike[k] = {
                     "strike": k,
                     "call_oi": 0.0,
                     "put_oi": 0.0,
-                    "lot_size": r["lot_size"] if r["lot_size"] > 0 else default_lot,
+                    "lot_size": lot_eff,
                 }
             if r["opt_tp"] == "CE":
                 by_strike[k]["call_oi"] += r["oi"]
             else:
                 by_strike[k]["put_oi"] += r["oi"]
 
+            opt_item = {
+                "strike": k,
+                "opt_tp": r["opt_tp"],
+                "oi": r["oi"],
+                "close": r.get("close", 0.0),
+                "lot_size": lot_eff,
+            }
+            if r["exp_dt"] == nearest_exp:
+                near_opts_list.append(opt_item)
+            elif next_exp and r["exp_dt"] == next_exp:
+                next_opts_list.append(opt_item)
+
+        sym_prep[sym] = {
+            "spot_close": spot_close,
+            "dte": dte,
+            "default_lot": default_lot,
+            "by_strike": by_strike,
+            "fut_recs": fut_recs,
+            "near_opts": near_opts_list,
+            "next_opts": next_opts_list,
+        }
+
+    shared_vols = compute_shared_volatilities(spot_hist_map, today_spots)
+
+    out_rows = []
+    out_snaps = []
+    raw_metrics_for_comp = []
+
+    for sym, prep in sorted(sym_prep.items()):
+        spot_close = prep["spot_close"]
+        dte = prep["dte"]
+        default_lot = prep["default_lot"]
+        vol_info = shared_vols.get(sym, {"sigma_d": 0.015, "sigma_h": 0.068, "zr_20": 0.0})
+        sigma_d = vol_info["sigma_d"]
+        sigma_h = vol_info["sigma_h"]
+
         prior_spots = [sp for d_prev, sp in spot_hist_map.get(sym, []) if d_prev < ymd][-20:]
         metrics = compute_gaussian_otm_pcr(
-            strike_rows=list(by_strike.values()),
+            strike_rows=list(prep["by_strike"].values()),
             spot_close=spot_close,
             dte=dte,
             trade_date=ymd,
             symbol=sym,
             prior_spots=prior_spots,
             default_lot_size=default_lot,
+            shared_sigma_h=sigma_h,
         )
 
-        # Continuous futures OI in shares across ALL live series (Near + Next + Far)
-        futs_sorted = sorted(fut_recs, key=lambda x: x["exp_dt"])
+        futs_sorted = sorted(prep["fut_recs"], key=lambda x: x["exp_dt"])
         fut_shares_total = sum(
             f["oi"] * (f["lot_size"] if f["lot_size"] > 0 else default_lot)
             for f in futs_sorted
@@ -409,7 +482,52 @@ def extract_modified_pcr_rows_from_bhavcopy(
             prior_55d_records=prior_fut_recs,
             active_otm_notional_today=otm_notional_today,
             prior_55d_otm_notionals=prior_otm_not,
+            shared_sigma_d=sigma_d,
         )
+
+        prev_rec = prior_fut_recs[-1] if prior_fut_recs else {}
+        prev5_sym = prev5_map.get(sym, {})
+        prev5_near = [
+            {
+                "strike": r["strike"],
+                "opt_tp": r["opt_tp"],
+                "oi": r["oi"],
+                "lot_size": r["lot_size"] if r["lot_size"] > 0 else default_lot,
+            }
+            for r in prev5_sym.get("opts", [])
+        ]
+
+        block3 = compute_option_walls_skew_block3(
+            near_opts=prep["near_opts"],
+            next_opts=prep["next_opts"],
+            spot_today=spot_close,
+            dte=dte,
+            shared_sigma_h=sigma_h,
+            zr_20=cap2["ZR_20D"],
+            prior_55d_records=prior_fut_recs,
+            prev_day_put_wall=prev_rec.get("put_wall_k"),
+            prev_day_call_wall=prev_rec.get("call_wall_k"),
+            prev_5d_near_opts=prev5_near,
+            prev_5d_next_opts=[],
+            liq_ratio_55d=cap2["Liq_Ratio_55D"],
+            active_otm_notional_today=otm_notional_today,
+            prior_55d_otm_notionals=prior_otm_not,
+        )
+
+        # Block 1 z-score / score on 0-100 scale
+        pcr_score_est = 50.0 + 25.0 * max(-2.0, min(2.0, metrics["Logit_Lt"]))
+        raw_item = {
+            "Symbol": sym,
+            "PCR_Score": pcr_score_est,
+            "ZR_20D": cap2["ZR_20D"],
+            "Skew_Diff_Est": block3["Skew_Diff_Est"] or 0.0,
+            "Capital_Commitment_Score": cap2["Capital_Commitment_Score"],
+            "Block3_Score": block3["Block3_Score"],
+            "Penalty_P": cap2["Penalty_P"],
+            "Ban_Flag": cap2["Ban_Flag"],
+            "Thin_IV_Flag": block3["Thin_IV_Flag"],
+        }
+        raw_metrics_for_comp.append(raw_item)
 
         row_clean = {k: v for k, v in metrics.items() if k != "OTM_Strike_JSON"}
         row_clean.update({
@@ -420,6 +538,17 @@ def extract_modified_pcr_rows_from_bhavcopy(
             "Penalty_R": cap2["Penalty_R"],
             "Lambda_Damper": cap2["Lambda_Damper"],
             "Ban_Flag": cap2["Ban_Flag"],
+            "Put_Wall_K": block3["Put_Wall_K"],
+            "Call_Wall_K": block3["Call_Wall_K"],
+            "D_Put_Sigma": block3["D_Put_Sigma"],
+            "D_Call_Sigma": block3["D_Call_Sigma"],
+            "Comp_A_PutFloor": block3["Comp_A_PutFloor"],
+            "Comp_B_CallRoom": block3["Comp_B_CallRoom"],
+            "Comp_C_Skew": block3["Comp_C_Skew"],
+            "Block3_Score": block3["Block3_Score"],
+            "Composite_Score": 50.0,
+            "Flags": "THIN_IV" if block3["Thin_IV_Flag"] else "",
+            "_b3_aux": block3,
         })
         out_rows.append(row_clean)
 
@@ -431,15 +560,28 @@ def extract_modified_pcr_rows_from_bhavcopy(
             "OTM_Strike_JSON": metrics["OTM_Strike_JSON"],
         })
 
-    return {"rows": out_rows, "snapshots": out_snaps}
+    comp_map = compute_daily_composite_scores(raw_metrics_for_comp, wall_test_passed=False)
+    final_rows = []
+    for r in out_rows:
+        sym = r["Symbol"]
+        c_res = comp_map.get(sym, {})
+        r["Composite_Score"] = c_res.get("Composite_Score", 50.0)
+        r["Flags"] = c_res.get("Flags", "")
+        b3_aux = r.pop("_b3_aux", {})
+        r["_b3_aux"] = b3_aux
+        final_rows.append(r)
+
+    return {"rows": final_rows, "snapshots": out_snaps}
 
 
 def update_modified_pcr_history(valid_dates):
     collected_rows = []
     collected_snaps = []
     spot_series, fut_series, mwpl_map = _load_prior_histories("data")
+    sorted_dates = sorted(valid_dates)
+    grouped_by_ymd = {}
 
-    for dt in sorted(valid_dates):
+    for dt in sorted_dates:
         ymd = dt.strftime("%Y%m%d")
         hist_path = f"data/history/fo_{ymd}.csv"
         csv_text = None
@@ -451,19 +593,27 @@ def update_modified_pcr_history(valid_dates):
                 csv_text = f.read()
 
         if csv_text:
+            grouped_by_ymd[ymd] = _parse_bhav_grouped(csv_text, dt)
+            ref_idx = max(0, len(grouped_by_ymd) - 6)
+            ref_ymds = sorted(grouped_by_ymd.keys())
+            prev5_grp = grouped_by_ymd[ref_ymds[ref_idx]] if len(ref_ymds) > 5 else {}
+
             extracted = extract_modified_pcr_rows_from_bhavcopy(
                 csv_text,
                 dt,
                 prior_spots_by_sym=spot_series,
                 prior_fut_hist_by_sym=fut_series,
                 mwpl_by_date_sym=mwpl_map,
+                prev_5d_grouped=prev5_grp,
             )
             day_rows = extracted.get("rows", [])
             day_snaps = extracted.get("snapshots", [])
-            collected_rows.extend(day_rows)
-            collected_snaps.extend(day_snaps)
 
+            clean_day_rows = []
             for r in day_rows:
+                b3_aux = r.pop("_b3_aux", {})
+                clean_day_rows.append(r)
+
                 sym = r.get("Symbol")
                 sp = r.get("Spot")
                 f_sh = r.get("Fut_OI_Shares")
@@ -478,22 +628,31 @@ def update_modified_pcr_history(valid_dates):
                                 s_list.append((ymd, val))
                                 s_list.sort(key=lambda x: x[0])
 
-                            f_val = float(f_sh or 0.0)
-                            if f_val > 0:
-                                f_list = fut_series.setdefault(sym, [])
-                                if not any(item["date"] == ymd for item in f_list):
-                                    f_list.append({
-                                        "date": ymd,
-                                        "fut_shares": f_val,
-                                        "spot": val,
-                                        "dte": int(dte_v or 15),
-                                        "roll_pct": 0.0,
-                                        "near_close": val,
-                                        "otm_notional": float(otm_sh or 0.0) * val,
-                                    })
-                                    f_list.sort(key=lambda x: x["date"])
+                            f_list = fut_series.setdefault(sym, [])
+                            if not any(item["date"] == ymd for item in f_list):
+                                f_list.append({
+                                    "date": ymd,
+                                    "fut_shares": float(f_sh or 0.0),
+                                    "spot": val,
+                                    "dte": int(dte_v or 15),
+                                    "roll_pct": 0.0,
+                                    "near_close": val,
+                                    "otm_notional": float(otm_sh or 0.0) * val,
+                                    "put_wall_k": float(r.get("Put_Wall_K") or 0.0),
+                                    "call_wall_k": float(r.get("Call_Wall_K") or 0.0),
+                                    "put_wall_share": b3_aux.get("Put_Wall_Share"),
+                                    "call_wall_share": b3_aux.get("Call_Wall_Share"),
+                                    "g5_put_wall": b3_aux.get("G5_Put_Wall"),
+                                    "g5_call_wall": b3_aux.get("G5_Call_Wall"),
+                                    "skew_diff": b3_aux.get("Skew_Diff_Est"),
+                                    "atm_iv": b3_aux.get("ATM_IV_Est"),
+                                })
+                                f_list.sort(key=lambda x: x["date"])
                     except ValueError:
                         pass
+
+            collected_rows.extend(clean_day_rows)
+            collected_snaps.extend(day_snaps)
 
     if not collected_rows:
         print("Warning: No option chain rows found to update Modified PCR history.")
@@ -511,7 +670,7 @@ def update_modified_pcr_history(valid_dates):
         strike_snapshots=collected_snaps,
     )
     print(
-        f"Updated Gaussian OTM PCR + Block 2 files (eligible 3Y F&O symbols: {res['eligible_count']}): "
+        f"Updated Block 1 + Block 2 + Block 3 files (eligible 3Y F&O symbols: {res['eligible_count']}): "
         f"{res['history_3y']}, {res['history_rolling']}, {res['latest']}"
     )
 
