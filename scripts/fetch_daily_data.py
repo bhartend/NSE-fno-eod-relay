@@ -8,9 +8,13 @@ from datetime import datetime, timedelta, timezone
 import requests
 
 sys.path.append(os.path.dirname(os.path.abspath(__file__)))
-from build_modified_pcr_3y import compute_band_pcr_from_strikes, upsert_and_export_3y_history
+from build_modified_pcr_3y import compute_gaussian_otm_pcr, upsert_and_export_3y_history
+from backfill_modified_pcr_3y import write_rolling_strike_snapshots
 
 IST = timezone(timedelta(hours=5, minutes=30))
+HISTORY_RETENTION_DAYS = 55
+SNAPSHOT_RETENTION_DAYS = 20
+
 HEADERS = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36",
     "Accept": "*/*",
@@ -133,14 +137,40 @@ def _parse_date_flexible(val):
     return None
 
 
-def extract_modified_pcr_rows_from_bhavcopy(csv_text, dt):
+def _load_prior_spot_series(data_dir="data"):
+    """Loads historical Spot closes by symbol from fno_history_3y.csv for 21D volatility."""
+    series_by_sym = {}
+    full_3y_path = os.path.join(data_dir, "fno_history_3y.csv")
+    if os.path.exists(full_3y_path) and os.path.getsize(full_3y_path) > 0:
+        with open(full_3y_path, "r", encoding="utf-8", errors="replace", newline="") as f:
+            for row in csv.DictReader(f):
+                dt = str(row.get("Date", "") or "").strip()
+                sym = str(row.get("Symbol", "") or "").strip().upper()
+                try:
+                    sp = float(row.get("Spot", "") or 0)
+                except ValueError:
+                    sp = 0.0
+                if dt and sym and sp > 0:
+                    series_by_sym.setdefault(sym, []).append((dt, sp))
+
+    for sym in series_by_sym:
+        series_by_sym[sym].sort(key=lambda x: x[0])
+    return series_by_sym
+
+
+def extract_modified_pcr_rows_from_bhavcopy(csv_text, dt, prior_spots_by_sym=None):
+    """
+    Extracts Near + Next month OTM Gaussian-weighted PCR rows and compact
+    20D OTM strike snapshots for a single Bhavcopy trading date `dt`.
+    Returns a dict: {"rows": [...], "snapshots": [...]}.
+    """
     ymd = dt.strftime("%Y%m%d")
     if not csv_text or len(csv_text) < 200:
-        return []
+        return {"rows": [], "snapshots": []}
 
     reader = csv.DictReader(io.StringIO(csv_text))
     if not reader.fieldnames:
-        return []
+        return {"rows": [], "snapshots": []}
 
     col_map = {h.strip().lower(): h for h in reader.fieldnames if h}
     inst_col = _pick_col(col_map, ["FinInstrmTp", "INSTRUMENT", "InstrmTp"])
@@ -149,10 +179,11 @@ def extract_modified_pcr_rows_from_bhavcopy(csv_text, dt):
     strk_col = _pick_col(col_map, ["StrkPric", "STRIKE_PR", "StrikePric"])
     opt_col = _pick_col(col_map, ["OptnTp", "OPTION_TYP", "OptTp"])
     oi_col = _pick_col(col_map, ["OpnIntrst", "OPEN_INT", "OI"])
+    lot_col = _pick_col(col_map, ["NewBrdLotQty", "MKT_LOT", "LotSize", "LOT_SIZE"])
     und_col = _pick_col(col_map, ["UndrlygPric", "UNDERLYING_VALUE", "SttlmPric", "ClsPric"])
 
     if not all([sym_col, exp_col, strk_col, opt_col, oi_col]):
-        return []
+        return {"rows": [], "snapshots": []}
 
     grouped = {}
     for raw_row in reader:
@@ -175,6 +206,15 @@ def extract_modified_pcr_rows_from_bhavcopy(csv_text, dt):
         except ValueError:
             continue
 
+        lot_val = 1.0
+        if lot_col:
+            try:
+                lv = float(str(raw_row.get(lot_col, "1")).replace(",", "").strip())
+                if lv > 0:
+                    lot_val = lv
+            except ValueError:
+                pass
+
         spot_val = None
         if und_col:
             try:
@@ -189,14 +229,23 @@ def extract_modified_pcr_rows_from_bhavcopy(csv_text, dt):
             "strike": strike,
             "opt_tp": "CE" if opt_tp in ("CE", "C") else "PE",
             "oi": max(0.0, oi),
+            "lot_size": lot_val,
             "spot": spot_val,
         })
 
     out_rows = []
+    out_snaps = []
+    spot_hist_map = prior_spots_by_sym or {}
+
     for sym, recs in grouped.items():
-        nearest_exp = min(r["exp_dt"] for r in recs)
-        near_recs = [r for r in recs if r["exp_dt"] == nearest_exp]
-        spots = [r["spot"] for r in near_recs if r["spot"] and r["spot"] > 0]
+        expiries = sorted({r["exp_dt"] for r in recs})
+        if not expiries:
+            continue
+        nearest_exp = expiries[0]
+        active_exps = set(expiries[:2])  # Near + Next expiries only (drop far months)
+        active_recs = [r for r in recs if r["exp_dt"] in active_exps]
+
+        spots = [r["spot"] for r in active_recs if r["spot"] and r["spot"] > 0]
         if not spots:
             spots = [r["spot"] for r in recs if r["spot"] and r["spot"] > 0]
         if not spots:
@@ -205,31 +254,55 @@ def extract_modified_pcr_rows_from_bhavcopy(csv_text, dt):
         spot_close = spots[0]
         dte = (nearest_exp - dt).days
 
+        lot_candidates = [r["lot_size"] for r in active_recs if r["lot_size"] and r["lot_size"] > 1]
+        default_lot = lot_candidates[0] if lot_candidates else 1.0
+
         by_strike = {}
-        for r in near_recs:
+        for r in active_recs:
             k = r["strike"]
             if k not in by_strike:
-                by_strike[k] = {"strike": k, "call_oi": 0.0, "put_oi": 0.0}
+                by_strike[k] = {
+                    "strike": k,
+                    "call_oi": 0.0,
+                    "put_oi": 0.0,
+                    "lot_size": r["lot_size"] if r["lot_size"] > 0 else default_lot,
+                }
             if r["opt_tp"] == "CE":
                 by_strike[k]["call_oi"] += r["oi"]
             else:
                 by_strike[k]["put_oi"] += r["oi"]
 
-        row = compute_band_pcr_from_strikes(
+        prior_spots = [sp for d_prev, sp in spot_hist_map.get(sym, []) if d_prev < ymd][-20:]
+        metrics = compute_gaussian_otm_pcr(
             strike_rows=list(by_strike.values()),
             spot_close=spot_close,
             dte=dte,
             trade_date=ymd,
             symbol=sym,
+            prior_spots=prior_spots,
+            default_lot_size=default_lot,
         )
-        out_rows.append(row)
 
-    return out_rows
+        out_rows.append({
+            k: v for k, v in metrics.items() if k != "OTM_Strike_JSON"
+        })
+        out_snaps.append({
+            "Date": ymd,
+            "Symbol": sym,
+            "Spot_Close": metrics["Spot"],
+            "Vol_21D": metrics["Vol_21D"],
+            "OTM_Strike_JSON": metrics["OTM_Strike_JSON"],
+        })
+
+    return {"rows": out_rows, "snapshots": out_snaps}
 
 
 def update_modified_pcr_history(valid_dates):
     collected_rows = []
-    for dt in valid_dates:
+    collected_snaps = []
+    spot_series = _load_prior_spot_series("data")
+
+    for dt in sorted(valid_dates):
         ymd = dt.strftime("%Y%m%d")
         hist_path = f"data/history/fo_{ymd}.csv"
         csv_text = None
@@ -241,22 +314,44 @@ def update_modified_pcr_history(valid_dates):
                 csv_text = f.read()
 
         if csv_text:
-            collected_rows.extend(extract_modified_pcr_rows_from_bhavcopy(csv_text, dt))
+            extracted = extract_modified_pcr_rows_from_bhavcopy(csv_text, dt, prior_spots_by_sym=spot_series)
+            day_rows = extracted.get("rows", [])
+            day_snaps = extracted.get("snapshots", [])
+            collected_rows.extend(day_rows)
+            collected_snaps.extend(day_snaps)
+
+            for r in day_rows:
+                sym = r.get("Symbol")
+                sp = r.get("Spot")
+                if sym and sp not in ("", None):
+                    try:
+                        val = float(sp)
+                        if val > 0:
+                            series = spot_series.setdefault(sym, [])
+                            if not any(d == ymd for d, _ in series):
+                                series.append((ymd, val))
+                                series.sort(key=lambda x: x[0])
+                    except ValueError:
+                        pass
 
     if not collected_rows:
         print("Warning: No option chain rows found to update Modified PCR history.")
         return
+
+    if collected_snaps:
+        write_rolling_strike_snapshots(collected_snaps, data_dir="data", keep_days=SNAPSHOT_RETENTION_DAYS)
 
     res = upsert_and_export_3y_history(
         new_daily_rows=collected_rows,
         data_dir="data",
         lookback_days=750,
         min_active_days=700,
-        rolling_sheet_days=60,
+        rolling_sheet_days=HISTORY_RETENTION_DAYS,
+        strike_snapshots=collected_snaps,
     )
     print(
-        f"Updated Modified PCR files (eligible 3Y F&O symbols: {res['eligible_count']}): "
-        f"{res['history_3y']}, {res['history_60d']}, {res['latest']}"
+        f"Updated Gaussian OTM PCR files (eligible 3Y F&O symbols: {res['eligible_count']}): "
+        f"{res['history_3y']}, {res['history_rolling']}, {res['latest']}"
     )
 
 
