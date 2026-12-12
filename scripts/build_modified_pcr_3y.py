@@ -66,6 +66,22 @@ def _ramp_centered(x):
     return _clamp(float(x) / 2.0, -1.0, 1.0)
 
 
+def _extract_spot_num(item):
+    if item is None:
+        return 0.0
+    if isinstance(item, (tuple, list)):
+        if len(item) >= 2:
+            item = item[1]
+        elif len(item) == 1:
+            item = item[0]
+        else:
+            return 0.0
+    try:
+        return float(item)
+    except (TypeError, ValueError):
+        return 0.0
+
+
 def compute_shared_volatilities(prior_spots_by_sym, today_spots_by_sym):
     """
     Shared daily log vol across all blocks:
@@ -78,8 +94,9 @@ def compute_shared_volatilities(prior_spots_by_sym, today_spots_by_sym):
 
     all_syms = sorted(set(prior_spots_by_sym.keys()) | set(today_spots_by_sym.keys()))
     for sym in all_syms:
-        hist = [float(s) for s in (prior_spots_by_sym.get(sym) or []) if s and float(s) > 0][-20:]
-        today_sp = float(today_spots_by_sym.get(sym) or 0.0)
+        raw_hist = prior_spots_by_sym.get(sym) or []
+        hist = [sp for sp in (_extract_spot_num(x) for x in raw_hist) if sp > 0][-20:]
+        today_sp = _extract_spot_num(today_spots_by_sym.get(sym))
         closes = hist + ([today_sp] if today_sp > 0 else [])
 
         if len(closes) >= 6:
@@ -113,9 +130,10 @@ def compute_clamped_vol_21d(prior_spots, current_spot, shared_sigma_h=None):
     """Uses shared sigma_H when supplied; falls back to 21D realized vol."""
     if shared_sigma_h is not None and float(shared_sigma_h) > 0:
         return float(shared_sigma_h)
-    closes = [float(s) for s in (prior_spots or []) if s and float(s) > 0][-20:]
-    if current_spot and float(current_spot) > 0:
-        closes.append(float(current_spot))
+    closes = [sp for sp in (_extract_spot_num(x) for x in (prior_spots or [])) if sp > 0][-20:]
+    cur_sp = _extract_spot_num(current_spot)
+    if cur_sp > 0:
+        closes.append(cur_sp)
     if len(closes) < 5:
         return 0.06
     log_rets = [math.log(closes[i] / closes[i - 1]) for i in range(1, len(closes)) if closes[i - 1] > 0]
