@@ -16,7 +16,6 @@ from build_modified_pcr_3y import (
     compute_shared_volatilities,
     upsert_and_export_3y_history,
 )
-from backfill_modified_pcr_3y import write_rolling_strike_snapshots
 
 IST = timezone(timedelta(hours=5, minutes=30))
 HISTORY_RETENTION_DAYS = 55
@@ -231,7 +230,6 @@ def _load_prior_histories(data_dir="data"):
 
 
 def _parse_bhav_grouped(csv_text, dt):
-    ymd = dt.strftime("%Y%m%d")
     if not csv_text or len(csv_text) < 200:
         return {}
     reader = csv.DictReader(io.StringIO(csv_text))
@@ -514,7 +512,6 @@ def extract_modified_pcr_rows_from_bhavcopy(
             prior_55d_otm_notionals=prior_otm_not,
         )
 
-        # Block 1 z-score / score on 0-100 scale
         pcr_score_est = 50.0 + 25.0 * max(-2.0, min(2.0, metrics["Logit_Lt"]))
         raw_item = {
             "Symbol": sym,
@@ -659,7 +656,11 @@ def update_modified_pcr_history(valid_dates):
         return
 
     if collected_snaps:
-        write_rolling_strike_snapshots(collected_snaps, data_dir="data", keep_days=SNAPSHOT_RETENTION_DAYS)
+        try:
+            from backfill_modified_pcr_3y import write_rolling_strike_snapshots
+            write_rolling_strike_snapshots(collected_snaps, data_dir="data", keep_days=SNAPSHOT_RETENTION_DAYS)
+        except Exception as e:
+            print(f"Snapshot writer skipped ({e}); continuing history export.")
 
     res = upsert_and_export_3y_history(
         new_daily_rows=collected_rows,
