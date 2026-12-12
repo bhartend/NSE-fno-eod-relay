@@ -1,17 +1,16 @@
-Symbol,Meeting_Date,Days_Away,Purpose
-CANFINHOME,2026-12-22,10,Board Meeting Intimation
-KOTAKBANK,2026-12-19,7,Board Meeting Intimation
-STCINDIA,2026-12-17,5,Board Meeting Intimation
-ANSALAPI,2026-12-16,4,Board Meeting Intimation
-GAIL,2026-12-16,4,Board Meeting Intimation
-HDBFS,2026-12-16,4,Board Meeting Intimation
-ORCHPHARMA,2026-12-16,4,Board Meeting Intimation
-SBC,2026-12-16,4,Board Meeting Intimation
-TNTELE,2026-12-16,4,Other business matters
-CAMLINFINE,2026-12-15,3,Board Meeting Intimation
-GULFPETRO,2026-12-15,3,Board Meeting Intimation
-KRISHIVAL,2026-12-15,3,Board Meeting Intimation
-CUBEINVIT,2026-12-14,2,Board Meeting Intimation
-GLOBAL,2026-12-14,2,Board Meeting Intimation
-SHAH,2026-12-14,2,Board Meeting Intimation
+Symbol,Meeting_Date,Trading_Days_Away,Purpose
+KOTAKBANK,2026-12-19,5,Board Meeting Intimation
+STCINDIA,2026-12-17,4,Board Meeting Intimation
+ANSALAPI,2026-12-16,3,Board Meeting Intimation
+GAIL,2026-12-16,3,Board Meeting Intimation
+HDBFS,2026-12-16,3,Board Meeting Intimation
+ORCHPHARMA,2026-12-16,3,Board Meeting Intimation
+SBC,2026-12-16,3,Board Meeting Intimation
+TNTELE,2026-12-16,3,Other business matters
+CAMLINFINE,2026-12-15,2,Board Meeting Intimation
+GULFPETRO,2026-12-15,2,Board Meeting Intimation
+KRISHIVAL,2026-12-15,2,Board Meeting Intimation
+CUBEINVIT,2026-12-14,1,Board Meeting Intimation
+GLOBAL,2026-12-14,1,Board Meeting Intimation
+SHAH,2026-12-14,1,Board Meeting Intimation
 PFOCUS,2026-12-12,0,Board Meeting Intimation
