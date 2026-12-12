@@ -9,26 +9,46 @@ def _clamp(val, lo, hi):
 
 
 def _mean(vals):
-    return sum(vals) / len(vals) if vals else 0.0
+    clean = [float(v) for v in (vals or []) if v is not None and not math.isnan(float(v))]
+    return (sum(clean) / len(clean)) if clean else 0.0
+
+
+def _median(vals):
+    clean = sorted(float(v) for v in (vals or []) if v is not None and not math.isnan(float(v)))
+    if not clean:
+        return 0.0
+    mid = len(clean) // 2
+    return clean[mid] if len(clean) % 2 == 1 else 0.5 * (clean[mid - 1] + clean[mid])
 
 
 def _stdev(vals, ddof=1):
-    n = len(vals)
+    clean = [float(v) for v in (vals or []) if v is not None and not math.isnan(float(v))]
+    n = len(clean)
     if n <= ddof:
         return 0.0
-    m = _mean(vals)
-    var = sum((x - m) ** 2 for x in vals) / (n - ddof)
+    m = _mean(clean)
+    var = sum((x - m) ** 2 for x in clean) / (n - ddof)
     return math.sqrt(max(0.0, var))
 
 
 def _percentile_rank(series_vals, current_val):
-    clean = [float(v) for v in series_vals if v is not None and not math.isnan(float(v))]
+    clean = [float(v) for v in (series_vals or []) if v is not None and not math.isnan(float(v))]
     if not clean:
         return 0.5
     if len(clean) == 1:
         return 1.0 if current_val >= clean[0] else 0.0
     leq = sum(1 for v in clean if v <= current_val)
     return _clamp(leq / len(clean), 0.0, 1.0)
+
+
+def _z_score(val, hist_vals, min_obs=5, clip_lim=5.0):
+    clean = [float(v) for v in (hist_vals or []) if v is not None and not math.isnan(float(v))]
+    if len(clean) < min_obs:
+        return 0.0
+    sd = _stdev(clean, ddof=1)
+    if sd <= 1e-8:
+        return 0.0
+    return _clamp((float(val) - _mean(clean)) / sd, -clip_lim, clip_lim)
 
 
 def _ramp_reward(z):
@@ -41,8 +61,58 @@ def _ramp_penalty(z):
     return _clamp(-z / 2.0, 0.0, 1.0)
 
 
-def compute_clamped_vol_21d(prior_spots, current_spot):
-    """21D realized log-return volatility clamped to [3.5%, 15.0%]."""
+def _ramp_centered(x):
+    """c(x) = clip(x / 2, -1, 1)"""
+    return _clamp(float(x) / 2.0, -1.0, 1.0)
+
+
+def compute_shared_volatilities(prior_spots_by_sym, today_spots_by_sym):
+    """
+    Shared daily log vol across all blocks:
+      sigma_d = 0.7 * own_20D_daily_log_vol + 0.3 * cross_sectional_median
+      sigma_H = sigma_d * sqrt(21)  (no hard clamp)
+    Returns {sym: {"sigma_d": ..., "sigma_h": ..., "zr_20": ...}}.
+    """
+    own_vols = {}
+    zr20_by_sym = {}
+
+    all_syms = sorted(set(prior_spots_by_sym.keys()) | set(today_spots_by_sym.keys()))
+    for sym in all_syms:
+        hist = [float(s) for s in (prior_spots_by_sym.get(sym) or []) if s and float(s) > 0][-20:]
+        today_sp = float(today_spots_by_sym.get(sym) or 0.0)
+        closes = hist + ([today_sp] if today_sp > 0 else [])
+
+        if len(closes) >= 6:
+            rets = [math.log(closes[i] / closes[i - 1]) for i in range(1, len(closes)) if closes[i - 1] > 0]
+            vol_d = _stdev(rets, ddof=1) if len(rets) >= 5 else 0.015
+        else:
+            vol_d = 0.015
+
+        own_vols[sym] = vol_d if vol_d > 1e-6 else 0.015
+
+        if len(hist) >= 20 and today_sp > 0 and hist[-20] > 0 and own_vols[sym] > 1e-6:
+            r20 = math.log(today_sp / hist[-20])
+            zr20_by_sym[sym] = _clamp(r20 / (own_vols[sym] * math.sqrt(20.0)), -5.0, 5.0)
+        else:
+            zr20_by_sym[sym] = 0.0
+
+    cs_med = _median(list(own_vols.values())) or 0.015
+    out = {}
+    for sym in all_syms:
+        sd = 0.7 * own_vols[sym] + 0.3 * cs_med
+        sd = max(1e-5, sd)
+        out[sym] = {
+            "sigma_d": sd,
+            "sigma_h": sd * math.sqrt(21.0),
+            "zr_20": zr20_by_sym.get(sym, 0.0),
+        }
+    return out
+
+
+def compute_clamped_vol_21d(prior_spots, current_spot, shared_sigma_h=None):
+    """Uses shared sigma_H when supplied; falls back to 21D realized vol."""
+    if shared_sigma_h is not None and float(shared_sigma_h) > 0:
+        return float(shared_sigma_h)
     closes = [float(s) for s in (prior_spots or []) if s and float(s) > 0][-20:]
     if current_spot and float(current_spot) > 0:
         closes.append(float(current_spot))
@@ -51,9 +121,7 @@ def compute_clamped_vol_21d(prior_spots, current_spot):
     log_rets = [math.log(closes[i] / closes[i - 1]) for i in range(1, len(closes)) if closes[i - 1] > 0]
     if len(log_rets) < 4:
         return 0.06
-    sigma_d = _stdev(log_rets, ddof=1)
-    sigma_21 = sigma_d * math.sqrt(21.0)
-    return _clamp(sigma_21, 0.035, 0.15)
+    return max(1e-4, _stdev(log_rets, ddof=1) * math.sqrt(21.0))
 
 
 def compute_gaussian_otm_pcr(
@@ -64,13 +132,14 @@ def compute_gaussian_otm_pcr(
     symbol,
     prior_spots=None,
     default_lot_size=1.0,
+    shared_sigma_h=None,
 ):
     """
-    Computes volatility-scaled Gaussian distance-weighted OTM option metrics
+    Block 1: Volatility-scaled Gaussian distance-weighted OTM option metrics
     across Near + Next expiries in shares.
     """
     spot = float(spot_close or 0.0)
-    vol_21d = compute_clamped_vol_21d(prior_spots, spot)
+    vol_21d = compute_clamped_vol_21d(prior_spots, spot, shared_sigma_h=shared_sigma_h)
 
     if spot <= 0.0 or not strike_rows:
         return {
@@ -153,9 +222,11 @@ def compute_capital_commitment_block2(
     prior_55d_records=None,
     active_otm_notional_today=0.0,
     prior_55d_otm_notionals=None,
+    shared_sigma_d=None,
     risk_free_rate=0.065,
     div_yield=0.012,
 ):
+    """Block 2: Capital Commitment (0-100 scale centered at 50)."""
     hist = sorted(
         [r for r in (prior_55d_records or []) if r.get("fut_shares", 0) > 0 and r.get("spot", 0) > 0],
         key=lambda x: str(x.get("date", "")),
@@ -200,7 +271,6 @@ def compute_capital_commitment_block2(
     g1_hist = _hist_log_changes(f_series, 1)
     g5_hist = _hist_log_changes(f_series, 5)
     g20_hist = _hist_log_changes(f_series, 20)
-
     r1_hist = _hist_log_changes(s_series, 1)
     r20_hist = _hist_log_changes(s_series, 20)
 
@@ -224,7 +294,11 @@ def compute_capital_commitment_block2(
     z5 = _z_for_horizon(f_t, f_prev5, g5_hist)
     z20 = _z_for_horizon(f_t, f_prev20, g20_hist)
 
-    sigma_d = _stdev(r1_hist, ddof=1) if len(r1_hist) >= 4 else (_stdev(r20_hist, ddof=1) / math.sqrt(20.0) if r20_hist else 0.015)
+    if shared_sigma_d is not None and float(shared_sigma_d) > 1e-6:
+        sigma_d = float(shared_sigma_d)
+    else:
+        sigma_d = _stdev(r1_hist, ddof=1) if len(r1_hist) >= 4 else (_stdev(r20_hist, ddof=1) / math.sqrt(20.0) if r20_hist else 0.015)
+
     zr5 = _clamp((math.log(s_t / s_prev5) / (sigma_d * math.sqrt(5.0))) if (s_prev5 > 0 and sigma_d > 1e-6) else 0.0, -5.0, 5.0)
     zr20 = _clamp((math.log(s_t / s_prev20) / (sigma_d * math.sqrt(20.0))) if (s_prev20 > 0 and sigma_d > 1e-6) else 0.0, -5.0, 5.0)
 
@@ -282,12 +356,7 @@ def compute_capital_commitment_block2(
 
     otm_notional = max(0.0, float(active_otm_notional_today or 0.0))
     prior_notionals = [float(x) for x in (prior_55d_otm_notionals or []) if x is not None and float(x) > 0]
-    if prior_notionals:
-        s_not = sorted(prior_notionals)
-        mid = len(s_not) // 2
-        med_not = s_not[mid] if len(s_not) % 2 == 1 else 0.5 * (s_not[mid - 1] + s_not[mid])
-    else:
-        med_not = otm_notional
+    med_not = _median(prior_notionals) if prior_notionals else otm_notional
 
     liq_ratio = (otm_notional / med_not) if med_not > 0 else 1.0
     lam = min(1.0, liq_ratio / 0.20)
@@ -314,25 +383,458 @@ def compute_capital_commitment_block2(
     }
 
 
-def combine_block1_and_block2(block1_pcr_score, block2_score, penalty_p, zr_20d=0.0, iv_skew_pct=0.0):
-    b1 = float(block1_pcr_score if block1_pcr_score is not None else 50.0)
-    b2 = float(block2_score if block2_score is not None else 50.0)
-    p_val = float(penalty_p or 0.0)
+def _put_proximity_band(d_put):
+    """0 below 0.3 sigma, ramps to 1 at 0.5 sigma, stays 1 until 1.5 sigma, fades to 0 by 2.5 sigma."""
+    if d_put < 0.3:
+        return 0.0
+    if d_put < 0.5:
+        return (d_put - 0.3) / 0.2
+    if d_put <= 1.5:
+        return 1.0
+    if d_put < 2.5:
+        return (2.5 - d_put) / 1.0
+    return 0.0
 
-    bearish_hedge = (float(zr_20d or 0.0) < -0.5) and (float(iv_skew_pct or 0.0) < -0.15)
-    oriented_b1 = (100.0 - b1) if bearish_hedge else b1
 
-    combined = 0.5 * oriented_b1 + 0.5 * b2
-    capped = False
-    if p_val >= 10.0 and combined > 60.0:
-        combined = 60.0
-        capped = True
+def _bucket_otm_notional(opt_rows, spot, sigma_h, side, bin_width=0.25, max_z=3.0):
+    """
+    Buckets OTM notional OI (OI * lot * spot) into 0.25*sigma_H bins within [-3*sigma_H, +3*sigma_H].
+    Returns list of dicts sorted by bucket index.
+    """
+    if spot <= 0 or sigma_h <= 1e-6 or not opt_rows:
+        return []
+    bins = {}
+    for r in opt_rows:
+        k = float(r.get("strike", 0.0) or 0.0)
+        if k <= 0:
+            continue
+        opt_tp = str(r.get("opt_tp", "") or "").upper()
+        if side == "PUT" and (opt_tp != "PE" or k > spot):
+            continue
+        if side == "CALL" and (opt_tp != "CE" or k < spot):
+            continue
+        oi = float(r.get("oi", 0.0) or 0.0)
+        lot = float(r.get("lot_size", 1.0) or 1.0)
+        if lot <= 0:
+            lot = 1.0
+        notional = max(0.0, oi * lot * spot)
+        if notional <= 0:
+            continue
+        z_k = math.log(k / spot) / sigma_h
+        if abs(z_k) > max_z:
+            continue
+        b_idx = int(math.floor(z_k / bin_width))
+        entry = bins.setdefault(b_idx, {"b_idx": b_idx, "notional": 0.0, "k_notional": 0.0})
+        entry["notional"] += notional
+        entry["k_notional"] += k * notional
+
+    out = []
+    for b_idx in sorted(bins.keys()):
+        b = bins[b_idx]
+        centroid_k = (b["k_notional"] / b["notional"]) if b["notional"] > 0 else spot
+        out.append({
+            "b_idx": b_idx,
+            "notional": b["notional"],
+            "centroid_k": centroid_k,
+        })
+    return out
+
+
+def _estimate_atm_skew_and_ivr(near_opts, next_opts, spot, sigma_h, dte, prior_55d_skew_ivr=None):
+    """
+    Estimates ATM call-put IV difference & 55D IV rank from liquid near-ATM strikes
+    within +/-0.5*sigma_H. Uses Next if DTE <= 7.
+    """
+    pool = next_opts if (int(dte or 0) <= 7 and next_opts) else near_opts
+    if spot <= 0 or sigma_h <= 1e-6 or not pool:
+        return {"skew_diff": None, "atm_iv": None, "ivr_55": 0.5, "thin_iv": True}
+
+    band_lo = spot * math.exp(-0.5 * sigma_h)
+    band_hi = spot * math.exp(0.5 * sigma_h)
+    t_yr = max(1.0 / 365.0, max(1, int(dte or 15)) / 365.0)
+    sqrt_t = math.sqrt(t_yr)
+
+    call_ivs = []
+    put_ivs = []
+    for r in pool:
+        k = float(r.get("strike", 0.0) or 0.0)
+        px = float(r.get("close", 0.0) or 0.0)
+        oi = float(r.get("oi", 0.0) or 0.0)
+        if k < band_lo or k > band_hi or px <= 0 or oi <= 0:
+            continue
+        iv_approx = _clamp((px / spot) * math.sqrt(2.0 * math.pi) / sqrt_t, 0.02, 2.5)
+        opt_tp = str(r.get("opt_tp", "") or "").upper()
+        if opt_tp == "CE":
+            call_ivs.append(iv_approx)
+        elif opt_tp == "PE":
+            put_ivs.append(iv_approx)
+
+    if not call_ivs or not put_ivs:
+        return {"skew_diff": None, "atm_iv": None, "ivr_55": 0.5, "thin_iv": True}
+
+    c_iv = _median(call_ivs)
+    p_iv = _median(put_ivs)
+    atm_iv = 0.5 * (c_iv + p_iv)
+    skew_diff = c_iv - p_iv
+
+    hist_list = prior_55d_skew_ivr or []
+    prior_skews = [float(x["skew_diff"]) for x in hist_list if x.get("skew_diff") is not None]
+    prior_ivs = [float(x["atm_iv"]) for x in hist_list if x.get("atm_iv") is not None]
+
+    ivr_55 = _percentile_rank(prior_ivs, atm_iv) if prior_ivs else 0.5
+    return {
+        "skew_diff": skew_diff,
+        "atm_iv": atm_iv,
+        "ivr_55": ivr_55,
+        "thin_iv": False,
+        "prior_skews": prior_skews,
+    }
+
+
+def compute_option_walls_skew_block3(
+    near_opts,
+    next_opts,
+    spot_today,
+    dte,
+    shared_sigma_h,
+    zr_20=0.0,
+    prior_55d_records=None,
+    prev_day_put_wall=None,
+    prev_day_call_wall=None,
+    prev_5d_near_opts=None,
+    prev_5d_next_opts=None,
+    liq_ratio_55d=1.0,
+    active_otm_notional_today=0.0,
+    prior_55d_otm_notionals=None,
+):
+    """
+    Block 3: Option Walls, Headroom & Volatility Skew (0-100 scale centered at 50).
+      Raw = 50 + A + B + C
+      A in [-20, +20], B in [-20, +20], C in [-10, +10]
+      Block3 = 50 + lambda * (Raw - 50), where lambda = min(1, Liq / 0.20)
+    """
+    s_t = max(0.0, float(spot_today or 0.0))
+    sig_h = max(1e-4, float(shared_sigma_h or 0.06))
+    dte_val = int(dte or 0)
+    hist = sorted(
+        [r for r in (prior_55d_records or []) if str(r.get("date", ""))],
+        key=lambda x: str(x.get("date", "")),
+    )[-55:]
+
+    if s_t <= 0.0:
+        return {
+            "Put_Wall_K": 0.0,
+            "Call_Wall_K": 0.0,
+            "D_Put_Sigma": 0.0,
+            "D_Call_Sigma": 0.0,
+            "Comp_A_PutFloor": 0.0,
+            "Comp_B_CallRoom": 0.0,
+            "Comp_C_Skew": 0.0,
+            "Thin_IV_Flag": True,
+            "Raw_Block3": 50.0,
+            "Block3_Score": 50.0,
+        }
+
+    use_next_for_walls = (dte_val <= 3 and bool(next_opts))
+    wall_pool = next_opts if use_next_for_walls else (near_opts + next_opts)
+    f_mult = 0.5 if (dte_val <= 3 and not use_next_for_walls) else 1.0
+
+    put_bins = _bucket_otm_notional(wall_pool, s_t, sig_h, "PUT", bin_width=0.25, max_z=3.0)
+    call_bins = _bucket_otm_notional(wall_pool, s_t, sig_h, "CALL", bin_width=0.25, max_z=3.0)
+
+    def _select_wall_with_hysteresis(bins, prev_k):
+        if not bins:
+            return (s_t * 0.95, 0.0, 1.0)
+        best = max(bins, key=lambda b: b["notional"])
+        tot_not = sum(b["notional"] for b in bins) or 1.0
+        chosen = best
+        if prev_k is not None and float(prev_k) > 0:
+            prev_z = math.log(float(prev_k) / s_t) / sig_h
+            prev_b_idx = int(math.floor(prev_z / 0.25))
+            prev_bin = next((b for b in bins if b["b_idx"] == prev_b_idx), None)
+            if prev_bin and best["b_idx"] != prev_b_idx:
+                if best["notional"] < 1.20 * prev_bin["notional"]:
+                    chosen = prev_bin
+        share = _clamp(chosen["notional"] / tot_not, 0.0, 1.0)
+        return (chosen["centroid_k"], chosen["notional"], share)
+
+    put_wall_k, put_wall_not, put_share = _select_wall_with_hysteresis(put_bins, prev_day_put_wall)
+    call_wall_k, call_wall_not, call_share = _select_wall_with_hysteresis(call_bins, prev_day_call_wall)
+
+    d_put = math.log(s_t / put_wall_k) / sig_h if put_wall_k > 0 else 0.0
+    d_call = math.log(call_wall_k / s_t) / sig_h if call_wall_k > 0 else 0.0
+
+    prior_put_shares = [float(r["put_wall_share"]) for r in hist if r.get("put_wall_share") is not None]
+    prior_call_shares = [float(r["call_wall_share"]) for r in hist if r.get("call_wall_share") is not None]
+    wz_put = _z_score(put_share, prior_put_shares)
+    wz_call = _z_score(call_share, prior_call_shares)
+
+    prev5_pool = (prev_5d_next_opts if use_next_for_walls else ((prev_5d_near_opts or []) + (prev_5d_next_opts or [])))
+
+    def _zone_notional(pool, center_k, half_width_sigma=0.25):
+        if not pool or center_k <= 0:
+            return 0.0
+        lo_k = center_k * math.exp(-half_width_sigma * sig_h)
+        hi_k = center_k * math.exp(half_width_sigma * sig_h)
+        total = 0.0
+        for r in pool:
+            k = float(r.get("strike", 0.0) or 0.0)
+            if lo_k <= k <= hi_k:
+                oi = float(r.get("oi", 0.0) or 0.0)
+                lot = float(r.get("lot_size", 1.0) or 1.0)
+                total += max(0.0, oi * (lot if lot > 0 else 1.0) * s_t)
+        return total
+
+    prev5_put_not = _zone_notional(prev5_pool, put_wall_k, 0.25)
+    prev5_call_not = _zone_notional(prev5_pool, call_wall_k, 0.25)
+
+    g5_put = math.log(max(1.0, put_wall_not) / max(1.0, prev5_put_not)) if (put_wall_not > 0 and prev5_put_not > 0) else 0.0
+    g5_call = math.log(max(1.0, call_wall_not) / max(1.0, prev5_call_not)) if (call_wall_not > 0 and prev5_call_not > 0) else 0.0
+
+    prior_g5_put = [float(r["g5_put_wall"]) for r in hist if r.get("g5_put_wall") is not None]
+    prior_g5_call = [float(r["g5_call_wall"]) for r in hist if r.get("g5_call_wall") is not None]
+    gz_put = _z_score(g5_put, prior_g5_put)
+    gz_call = _z_score(g5_call, prior_g5_call)
+
+    breached = (prev_day_put_wall is not None and float(prev_day_put_wall) > 0 and s_t < float(prev_day_put_wall))
+    if breached:
+        comp_a = -10.0
+    else:
+        f_prox = _put_proximity_band(d_put) * f_mult
+        comp_a = _clamp(20.0 * f_prox * (0.5 * _ramp_centered(wz_put) + 0.5 * _ramp_centered(gz_put)), -20.0, 20.0)
+
+    momentum_m = _clamp(float(zr_20 or 0.0), 0.0, 1.0)
+    headroom_pts = 15.0 * momentum_m * (2.0 * _clamp(d_call / 1.5, 0.0, 1.0) - 1.0)
+    near_wall_pen = 0.0
+    if d_call < 0.75:
+        near_wall_pen = 10.0 * (1.0 - _clamp(d_call / 0.75, 0.0, 1.0)) * _clamp(gz_call / 2.0, 0.0, 1.0)
+    comp_b = _clamp(headroom_pts - near_wall_pen, -20.0, 20.0)
+
+    skew_info = _estimate_atm_skew_and_ivr(near_opts, next_opts, s_t, sig_h, dte_val, prior_55d_skew_ivr=hist)
+    thin_iv = bool(skew_info.get("thin_iv", True))
+    if thin_iv or skew_info.get("skew_diff") is None:
+        comp_c = 0.0
+    else:
+        z_skew = _z_score(skew_info["skew_diff"], skew_info.get("prior_skews", []))
+        ivr_55 = float(skew_info.get("ivr_55", 0.5))
+        rich_iv_fade = 1.0 - _clamp((ivr_55 * 100.0 - 50.0) / 30.0, 0.0, 1.0)
+        comp_c = _clamp(10.0 * _ramp_centered(z_skew) * rich_iv_fade, -10.0, 10.0)
+
+    raw_block3 = _clamp(50.0 + comp_a + comp_b + comp_c, 0.0, 100.0)
+
+    otm_not = max(0.0, float(active_otm_notional_today or 0.0))
+    prior_not = [float(x) for x in (prior_55d_otm_notionals or []) if x is not None and float(x) > 0]
+    med_not = _median(prior_not) if prior_not else (otm_not if otm_not > 0 else 1.0)
+    liq_ratio = float(liq_ratio_55d) if (liq_ratio_55d and not prior_not) else ((otm_not / med_not) if med_not > 0 else 1.0)
+    lam = min(1.0, liq_ratio / 0.20)
+    final_block3 = 50.0 + lam * (raw_block3 - 50.0)
 
     return {
-        "Oriented_Block1_Score": round(oriented_b1, 1),
-        "Combined_Score": round(combined, 1),
-        "Unwinding_Cap_Applied": capped,
+        "Put_Wall_K": round(put_wall_k, 2),
+        "Call_Wall_K": round(call_wall_k, 2),
+        "Put_Wall_Share": round(put_share, 4),
+        "Call_Wall_Share": round(call_share, 4),
+        "D_Put_Sigma": round(d_put, 3),
+        "D_Call_Sigma": round(d_call, 3),
+        "G5_Put_Wall": round(g5_put, 4),
+        "G5_Call_Wall": round(g5_call, 4),
+        "ATM_IV_Est": round(skew_info["atm_iv"], 4) if skew_info.get("atm_iv") is not None else None,
+        "Skew_Diff_Est": round(skew_info["skew_diff"], 4) if skew_info.get("skew_diff") is not None else None,
+        "Comp_A_PutFloor": round(comp_a, 2),
+        "Comp_B_CallRoom": round(comp_b, 2),
+        "Comp_C_Skew": round(comp_c, 2),
+        "Thin_IV_Flag": thin_iv,
+        "Raw_Block3": round(raw_block3, 2),
+        "Block3_Score": round(final_block3, 1),
     }
+
+
+def _cross_sectional_percentiles(vals_by_sym):
+    """Converts {sym: score} into daily cross-sectional percentile ranks in [0, 100]."""
+    valid = [(k, float(v)) for k, v in vals_by_sym.items() if v is not None and not math.isnan(float(v))]
+    n = len(valid)
+    if n == 0:
+        return {}
+    if n == 1:
+        return {valid[0][0]: 50.0}
+    sorted_vals = sorted(v for _, v in valid)
+    out = {}
+    for sym, val in valid:
+        below = sum(1 for x in sorted_vals if x < val)
+        eq = sum(1 for x in sorted_vals if x == val)
+        pct = ((below + 0.5 * eq) / n) * 100.0
+        out[sym] = round(_clamp(pct, 0.0, 100.0), 1)
+    return out
+
+
+def compute_daily_composite_scores(
+    stock_metrics_list,
+    wall_test_passed=False,
+    days_to_event_by_sym=None,
+    shrink_toward_equal_ic=0.5,
+    ic_weights_hint=None,
+):
+    """
+    Combines Block 1 (oriented), Block 2, and Block 3 via daily cross-sectional
+    percentile ranks across the active universe:
+      - Start at 1/3 each; cap Block 3 weight at 0.25 until wall test passes
+      - Blend partial step (default 50%) toward rank-IC weights if provided
+      - Cap at 60 if Block 2 Penalty P >= 10
+      - BAN names censored
+      - If event within <= 5 days: Composite = 50 + 0.5 * (Composite - 50) and flag EVENT
+    """
+    ev_map = days_to_event_by_sym or {}
+
+    b1_raw = {}
+    b2_raw = {}
+    b3_raw = {}
+    for item in (stock_metrics_list or []):
+        sym = str(item.get("Symbol", "")).strip().upper()
+        if not sym:
+            continue
+        b1 = float(item.get("PCR_Score", 50.0) or 50.0)
+        zr20 = float(item.get("ZR_20D", 0.0) or 0.0)
+        skew_d = float(item.get("Skew_Diff_Est", 0.0) or 0.0)
+        oriented_b1 = (100.0 - b1) if (zr20 < -0.5 and skew_d < -0.02) else b1
+
+        b1_raw[sym] = oriented_b1
+        b2_raw[sym] = float(item.get("Capital_Commitment_Score", 50.0) or 50.0)
+        b3_raw[sym] = float(item.get("Block3_Score", 50.0) or 50.0)
+
+    p1 = _cross_sectional_percentiles(b1_raw)
+    p2 = _cross_sectional_percentiles(b2_raw)
+    p3 = _cross_sectional_percentiles(b3_raw)
+
+    w1, w2, w3 = (1.0 / 3.0), (1.0 / 3.0), (1.0 / 3.0)
+    if not wall_test_passed:
+        w3 = 0.25
+        rem = 0.75
+        w1 = rem * 0.5
+        w2 = rem * 0.5
+
+    if ic_weights_hint and len(ic_weights_hint) == 3:
+        h1, h2, h3 = [max(0.0, float(x)) for x in ic_weights_hint]
+        s_h = h1 + h2 + h3
+        if s_h > 0:
+            h1, h2, h3 = h1 / s_h, h2 / s_h, h3 / s_h
+            alpha = _clamp(float(shrink_toward_equal_ic or 0.0), 0.0, 1.0)
+            w1 = (1.0 - alpha) * w1 + alpha * h1
+            w2 = (1.0 - alpha) * w2 + alpha * h2
+            w3 = (1.0 - alpha) * w3 + alpha * h3
+            if not wall_test_passed and w3 > 0.25:
+                excess = w3 - 0.25
+                w3 = 0.25
+                denom = max(1e-9, w1 + w2)
+                w1 += excess * (w1 / denom)
+                w2 += excess * (w2 / denom)
+            tot_w = w1 + w2 + w3
+            w1, w2, w3 = w1 / tot_w, w2 / tot_w, w3 / tot_w
+
+    results = {}
+    for item in (stock_metrics_list or []):
+        sym = str(item.get("Symbol", "")).strip().upper()
+        if not sym:
+            continue
+        r1 = p1.get(sym, 50.0)
+        r2 = p2.get(sym, 50.0)
+        r3 = p3.get(sym, 50.0)
+
+        comp = w1 * r1 + w2 * r2 + w3 * r3
+        pen_p = float(item.get("Penalty_P", 0.0) or 0.0)
+        ban_flag = str(item.get("Ban_Flag", "NORMAL") or "NORMAL").upper()
+        capped = False
+
+        if ban_flag != "BAN" and pen_p >= 10.0 and comp > 60.0:
+            comp = 60.0
+            capped = True
+
+        ev_days = ev_map.get(sym)
+        event_flag = (ev_days is not None and int(ev_days) <= 5)
+        if event_flag:
+            comp = 50.0 + 0.5 * (comp - 50.0)
+
+        flags = []
+        if ban_flag == "BAN":
+            flags.append("BAN")
+        elif ban_flag == "WATCH":
+            flags.append("WATCH")
+        if event_flag:
+            flags.append("EVENT")
+        if item.get("Thin_IV_Flag"):
+            flags.append("THIN_IV")
+
+        results[sym] = {
+            "Pctl_Block1": r1,
+            "Pctl_Block2": r2,
+            "Pctl_Block3": r3,
+            "Composite_Score": round(_clamp(comp, 0.0, 100.0), 1),
+            "Unwinding_Cap_60": capped,
+            "Event_Flag": event_flag,
+            "Flags": ",".join(flags),
+        }
+
+    return results
+
+
+def run_put_wall_breach_test(records_by_sym, horizons=(5, 20)):
+    """
+    Wall validation test: buckets by d_put and measures how often close falls
+    below Put_Wall_K within 5D and 20D versus unconditional rate.
+    """
+    buckets = {
+        "d_put < 0.3": [],
+        "0.3 <= d_put < 0.5": [],
+        "0.5 <= d_put <= 1.5": [],
+        "1.5 < d_put <= 2.5": [],
+        "d_put > 2.5": [],
+    }
+    all_breach = {h: [] for h in horizons}
+
+    for _, rows in (records_by_sym or {}).items():
+        s_rows = sorted(rows, key=lambda x: str(x.get("Date", "")))
+        for i, r in enumerate(s_rows):
+            pw = float(r.get("Put_Wall_K", 0.0) or 0.0)
+            dp = float(r.get("D_Put_Sigma", 0.0) or 0.0)
+            if pw <= 0:
+                continue
+            if dp < 0.3:
+                b_key = "d_put < 0.3"
+            elif dp < 0.5:
+                b_key = "0.3 <= d_put < 0.5"
+            elif dp <= 1.5:
+                b_key = "0.5 <= d_put <= 1.5"
+            elif dp <= 2.5:
+                b_key = "1.5 < d_put <= 2.5"
+            else:
+                b_key = "d_put > 2.5"
+
+            obs = {}
+            valid_any = False
+            for h in horizons:
+                if i + h < len(s_rows):
+                    fut_close = float(s_rows[i + h].get("Spot", 0.0) or 0.0)
+                    if fut_close > 0:
+                        breached = 1.0 if fut_close < pw else 0.0
+                        obs[h] = breached
+                        all_breach[h].append(breached)
+                        valid_any = True
+            if valid_any:
+                buckets[b_key].append(obs)
+
+    summary = {
+        "unconditional_breach_rate": {
+            f"{h}d": round(_mean(all_breach[h]), 4) for h in horizons
+        },
+        "buckets": {},
+    }
+    for b_key, items in buckets.items():
+        b_stats = {"count": len(items)}
+        for h in horizons:
+            vals = [x[h] for x in items if h in x]
+            b_stats[f"breach_{h}d"] = round(_mean(vals), 4) if vals else None
+        summary["buckets"][b_key] = b_stats
+
+    return summary
 
 
 def upsert_and_export_3y_history(
@@ -367,6 +869,16 @@ def upsert_and_export_3y_history(
         "Penalty_R",
         "Lambda_Damper",
         "Ban_Flag",
+        "Put_Wall_K",
+        "Call_Wall_K",
+        "D_Put_Sigma",
+        "D_Call_Sigma",
+        "Comp_A_PutFloor",
+        "Comp_B_CallRoom",
+        "Comp_C_Skew",
+        "Block3_Score",
+        "Composite_Score",
+        "Flags",
     ]
 
     existing_map = {}
