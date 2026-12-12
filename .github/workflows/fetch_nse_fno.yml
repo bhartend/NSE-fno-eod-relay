@@ -32,6 +32,9 @@ jobs:
       - name: Run Block 3 Validation
         run: python scripts/run_block3_validation.py
 
+      - name: Run Block 4 Validation
+        run: python scripts/run_block4_validation.py
+
       - name: Commit & Push Updated Data
         run: |
           git config --local user.email "github-actions[bot]@users.noreply.github.com"
