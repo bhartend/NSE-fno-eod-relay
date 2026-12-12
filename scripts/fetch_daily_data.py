@@ -1,5 +1,6 @@
 import csv
 import io
+import math
 import os
 import sys
 import time
@@ -10,6 +11,7 @@ import requests
 sys.path.append(os.path.dirname(os.path.abspath(__file__)))
 from build_modified_pcr_3y import (
     compute_capital_commitment_block2,
+    compute_cash_delivery_block4,
     compute_daily_composite_scores,
     compute_gaussian_otm_pcr,
     compute_option_walls_skew_block3,
@@ -20,6 +22,7 @@ from build_modified_pcr_3y import (
 IST = timezone(timedelta(hours=5, minutes=30))
 HISTORY_RETENTION_DAYS = 55
 SNAPSHOT_RETENTION_DAYS = 20
+DELIV_RETENTION_DAYS = 85
 
 HEADERS = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36",
@@ -65,13 +68,13 @@ def download_fo_bhavcopy(dt):
     return extract_first_csv(raw)
 
 
-def find_latest_and_history_fo(target_trading_days=25):
+def find_latest_and_history_fo(target_trading_days=85):
     now_ist = datetime.now(IST).date()
     valid_dates = []
     latest_csv = None
     latest_ymd = None
 
-    for offset in range(0, 60):
+    for offset in range(0, 145):
         dt = now_ist - timedelta(days=offset)
         if dt.weekday() >= 5:
             continue
@@ -108,7 +111,7 @@ def find_latest_and_history_fo(target_trading_days=25):
         f.write(latest_ymd)
 
     valid_ymds = sorted([d.strftime("%Y%m%d") for d in valid_dates])
-    keep_set = set(valid_ymds)
+    keep_set = set(valid_ymds[-25:])
     for fname in os.listdir("data/history"):
         if fname.startswith("fo_") and fname.endswith(".csv"):
             fymd = fname[3:11]
@@ -119,7 +122,7 @@ def find_latest_and_history_fo(target_trading_days=25):
                     pass
 
     with open("data/history/available_dates.txt", "w", encoding="utf-8") as f:
-        f.write("\n".join(valid_ymds) + "\n")
+        f.write("\n".join(valid_ymds[-25:]) + "\n")
 
     return valid_dates
 
@@ -144,10 +147,6 @@ def _parse_date_flexible(val):
 
 
 def _load_prior_histories(data_dir="data"):
-    """
-    Loads prior Spot closes, prior Futures/OTM/Block3 history from fno_history_3y.csv,
-    and historical MWPL CSVs.
-    """
     spot_by_sym = {}
     fut_by_sym = {}
     mwpl_by_date_sym = {}
@@ -227,6 +226,66 @@ def _load_prior_histories(data_dir="data"):
         fut_by_sym[sym].sort(key=lambda x: x["date"])
 
     return spot_by_sym, fut_by_sym, mwpl_by_date_sym
+
+
+def _load_delivery_series_by_sym(data_dir="data", event_dates_by_sym=None):
+    """
+    Loads cached daily EQ delivery rows from data/deliv_history/deliv_YYYYMMDD.csv
+    and tags expiry/event/rebalance flags so Block 4 builds a clean baseline.
+    """
+    ev_map = event_dates_by_sym or {}
+    by_sym = {}
+    deliv_dir = os.path.join(data_dir, "deliv_history")
+    if not os.path.isdir(deliv_dir):
+        return by_sym
+
+    for fname in sorted(os.listdir(deliv_dir)):
+        if not (fname.startswith("deliv_") and fname.endswith(".csv")):
+            continue
+        ymd = fname[6:14]
+        fpath = os.path.join(deliv_dir, fname)
+        try:
+            dt_obj = datetime.strptime(ymd, "%Y%m%d").date()
+            # Monthly F&O expiry falls on last Thursday of month
+            next_week = dt_obj + timedelta(days=7)
+            is_month_end_thu = (dt_obj.weekday() == 3 and next_week.month != dt_obj.month)
+        except ValueError:
+            is_month_end_thu = False
+
+        with open(fpath, "r", encoding="utf-8", errors="replace", newline="") as f:
+            for r in csv.DictReader(f):
+                sym = str(r.get("Symbol", "") or "").strip().upper()
+                if not sym:
+                    continue
+                try:
+                    dp = float(r.get("Deliv_Per", 0.0) or 0.0)
+                    trd_q = float(r.get("TTL_TRD_QTY", 0.0) or 0.0)
+                    deliv_q = float(r.get("DELIV_QTY", 0.0) or 0.0)
+                    turn_l = float(r.get("TURNOVER_LACS", 0.0) or 0.0)
+                    close_p = float(r.get("Close", 0.0) or 0.0)
+                except ValueError:
+                    continue
+
+                # Approximate turnover in INR if TURNOVER_LACS is absent
+                turnover_val = turn_l * 1e5 if turn_l > 0 else (trd_q * close_p)
+                sym_ev_dates = ev_map.get(sym, set())
+                is_evt = ymd in sym_ev_dates
+
+                by_sym.setdefault(sym, []).append({
+                    "date": ymd,
+                    "close": close_p,
+                    "deliv_per": dp,
+                    "trd_qty": trd_q,
+                    "deliv_qty": deliv_q,
+                    "turnover": turnover_val,
+                    "is_expiry": is_month_end_thu,
+                    "is_rebalance": False,
+                    "is_event": is_evt,
+                })
+
+    for sym in by_sym:
+        by_sym[sym].sort(key=lambda x: x["date"])
+    return by_sym
 
 
 def _parse_bhav_grouped(csv_text, dt):
@@ -333,12 +392,9 @@ def extract_modified_pcr_rows_from_bhavcopy(
     prior_fut_hist_by_sym=None,
     mwpl_by_date_sym=None,
     prev_5d_grouped=None,
+    deliv_series_by_sym=None,
+    trading_days_to_event_by_sym=None,
 ):
-    """
-    Extracts Block 1 (Gaussian OTM PCR), Block 2 (Capital Commitment across
-    Near+Next+Far futures shares), Block 3 (Option Walls, Headroom & Skew),
-    and daily Composite scores for trading date `dt`.
-    """
     ymd = dt.strftime("%Y%m%d")
     grouped = _parse_bhav_grouped(csv_text, dt)
     if not grouped:
@@ -348,6 +404,8 @@ def extract_modified_pcr_rows_from_bhavcopy(
     fut_hist_map = prior_fut_hist_by_sym or {}
     mwpl_map = mwpl_by_date_sym or {}
     prev5_map = prev_5d_grouped or {}
+    deliv_map = deliv_series_by_sym or {}
+    ev_tdays_map = trading_days_to_event_by_sym or {}
 
     today_spots = {}
     sym_prep = {}
@@ -436,7 +494,10 @@ def extract_modified_pcr_rows_from_bhavcopy(
         sigma_d = vol_info["sigma_d"]
         sigma_h = vol_info["sigma_h"]
 
-        prior_spots = [sp for d_prev, sp in spot_hist_map.get(sym, []) if d_prev < ymd][-20:]
+        prior_spot_pairs = [(d_p, sp) for d_p, sp in spot_hist_map.get(sym, []) if d_p < ymd]
+        prior_spots = [sp for _, sp in prior_spot_pairs][-20:]
+        spot_5d_ago = prior_spot_pairs[-5][1] if len(prior_spot_pairs) >= 5 else (prior_spot_pairs[0][1] if prior_spot_pairs else spot_close)
+
         metrics = compute_gaussian_otm_pcr(
             strike_rows=list(prep["by_strike"].values()),
             spot_close=spot_close,
@@ -512,6 +573,34 @@ def extract_modified_pcr_rows_from_bhavcopy(
             prior_55d_otm_notionals=prior_otm_not,
         )
 
+        deliv_hist_sym = [r for r in deliv_map.get(sym, []) if str(r.get("date", "")) <= ymd][-65:]
+        if not deliv_hist_sym or deliv_hist_sym[-1]["date"] != ymd:
+            # Mark expiry flag on today if dte <= 1
+            deliv_hist_sym.append({
+                "date": ymd,
+                "close": spot_close,
+                "deliv_per": 0.0,
+                "trd_qty": 0.0,
+                "deliv_qty": 0.0,
+                "turnover": 0.0,
+                "is_expiry": (dte <= 1),
+                "is_rebalance": False,
+                "is_event": (ymd in (ev_tdays_map.get(sym, {}) if isinstance(ev_tdays_map.get(sym), dict) else set())),
+            })
+        elif dte <= 1:
+            deliv_hist_sym[-1]["is_expiry"] = True
+
+        block4 = compute_cash_delivery_block4(
+            deliv_history_rows=deliv_hist_sym,
+            spot_today=spot_close,
+            spot_5d_ago=spot_5d_ago,
+            shared_sigma_d=sigma_d,
+            z_excess_basis=cap2["Z_Excess_Basis"],
+            fut_z_5d=cap2["Z_5D"],
+            allow_low_deliv_down_bonus=True,
+            exclude_events_from_baseline=True,
+        )
+
         pcr_score_est = 50.0 + 25.0 * max(-2.0, min(2.0, metrics["Logit_Lt"]))
         raw_item = {
             "Symbol": sym,
@@ -520,9 +609,12 @@ def extract_modified_pcr_rows_from_bhavcopy(
             "Skew_Diff_Est": block3["Skew_Diff_Est"] or 0.0,
             "Capital_Commitment_Score": cap2["Capital_Commitment_Score"],
             "Block3_Score": block3["Block3_Score"],
+            "Block4_Score": block4["Block4_Score"],
             "Penalty_P": cap2["Penalty_P"],
             "Ban_Flag": cap2["Ban_Flag"],
             "Thin_IV_Flag": block3["Thin_IV_Flag"],
+            "No_Deliv_Flag": block4["No_Deliv_Flag"],
+            "Arb_Risk_Flag": block4["Arb_Risk_Flag"],
         }
         raw_metrics_for_comp.append(raw_item)
 
@@ -543,8 +635,13 @@ def extract_modified_pcr_rows_from_bhavcopy(
             "Comp_B_CallRoom": block3["Comp_B_CallRoom"],
             "Comp_C_Skew": block3["Comp_C_Skew"],
             "Block3_Score": block3["Block3_Score"],
+            "Deliv_5D_VW": block4["Deliv_5D_VW"],
+            "Deliv_Z": block4["Deliv_Z"],
+            "Dir_5D": block4["Dir_5D"],
+            "Lambda4_Damper": block4["Lambda4_Damper"],
+            "Block4_Score": block4["Block4_Score"],
             "Composite_Score": 50.0,
-            "Flags": "THIN_IV" if block3["Thin_IV_Flag"] else "",
+            "Flags": "",
             "_b3_aux": block3,
         })
         out_rows.append(row_clean)
@@ -557,7 +654,16 @@ def extract_modified_pcr_rows_from_bhavcopy(
             "OTM_Strike_JSON": metrics["OTM_Strike_JSON"],
         })
 
-    comp_map = compute_daily_composite_scores(raw_metrics_for_comp, wall_test_passed=False)
+    tdays_ev_lookup = {}
+    for s_key, val in ev_tdays_map.items():
+        if isinstance(val, (int, float)):
+            tdays_ev_lookup[s_key] = int(val)
+
+    comp_map = compute_daily_composite_scores(
+        raw_metrics_for_comp,
+        wall_test_passed=False,
+        days_to_event_by_sym=tdays_ev_lookup,
+    )
     final_rows = []
     for r in out_rows:
         sym = r["Symbol"]
@@ -571,7 +677,7 @@ def extract_modified_pcr_rows_from_bhavcopy(
     return {"rows": final_rows, "snapshots": out_snaps}
 
 
-def update_modified_pcr_history(valid_dates):
+def update_modified_pcr_history(valid_dates, deliv_series_by_sym=None, trading_days_to_event_by_sym=None):
     collected_rows = []
     collected_snaps = []
     spot_series, fut_series, mwpl_map = _load_prior_histories("data")
@@ -602,6 +708,8 @@ def update_modified_pcr_history(valid_dates):
                 prior_fut_hist_by_sym=fut_series,
                 mwpl_by_date_sym=mwpl_map,
                 prev_5d_grouped=prev5_grp,
+                deliv_series_by_sym=deliv_series_by_sym,
+                trading_days_to_event_by_sym=trading_days_to_event_by_sym,
             )
             day_rows = extracted.get("rows", [])
             day_snaps = extracted.get("snapshots", [])
@@ -671,16 +779,16 @@ def update_modified_pcr_history(valid_dates):
         strike_snapshots=collected_snaps,
     )
     print(
-        f"Updated Block 1 + Block 2 + Block 3 files (eligible 3Y F&O symbols: {res['eligible_count']}): "
+        f"Updated Blocks 1-4 files (eligible 3Y F&O symbols: {res['eligible_count']}): "
         f"{res['history_3y']}, {res['history_rolling']}, {res['latest']}"
     )
 
 
 def download_mwpl(valid_dates):
     latest_saved = False
-    keep_set = {d.strftime("%Y%m%d") for d in valid_dates}
+    keep_set = {d.strftime("%Y%m%d") for d in valid_dates[:25]}
 
-    for dt in valid_dates:
+    for dt in valid_dates[:25]:
         ymd = dt.strftime("%Y%m%d")
         dmy = dt.strftime("%d%m%Y")
         hist_path = f"data/history/mwpl_{ymd}.csv"
@@ -753,8 +861,24 @@ def download_mwpl(valid_dates):
 
 
 def download_fii_macro(valid_dates):
-    parsed_days = []
-    for dt in valid_dates[:5]:
+    """
+    Maintains 55-day FII macro history for dashboard regime banner (55D z-score
+    of FII index futures long % and 5D sum of stock futures net flow).
+    Does not enter stock cross-sectional percentile ranks.
+    """
+    hist_path = "data/latest_fii_macro_history.csv"
+    hist_by_date = {}
+    if os.path.exists(hist_path) and os.path.getsize(hist_path) > 50:
+        with open(hist_path, "r", encoding="utf-8", errors="replace", newline="") as f:
+            for r in csv.DictReader(f):
+                dt_s = str(r.get("Date", "") or "").strip()
+                if dt_s:
+                    hist_by_date[dt_s] = r
+
+    for dt in valid_dates[:10]:
+        ymd = dt.strftime("%Y%m%d")
+        if ymd in hist_by_date:
+            continue
         dmy = dt.strftime("%d%m%Y")
         url = f"https://nsearchives.nseindia.com/content/nsccl/fao_participant_oi_{dmy}.csv"
         raw = fetch_url(url)
@@ -766,10 +890,9 @@ def download_fii_macro(valid_dates):
         if start_idx is None:
             continue
         reader = csv.DictReader(lines[start_idx:])
-        day_data = {"date": dt.strftime("%Y%m%d"), "rows": {}}
         for r in reader:
             ctype = (r.get("Client Type") or "").strip().upper()
-            if ctype in ("FII", "DII", "PRO", "CLIENT"):
+            if ctype == "FII":
                 def num(k):
                     try:
                         return float(str(r.get(k, "0")).replace(",", "").strip())
@@ -779,46 +902,58 @@ def download_fii_macro(valid_dates):
                 idx_short = num("Future Index Short")
                 stk_long = num("Future Stock Long")
                 stk_short = num("Future Stock Short")
-                day_data["rows"][ctype] = {
-                    "idx_long": idx_long,
-                    "idx_short": idx_short,
-                    "idx_net": idx_long - idx_short,
-                    "idx_long_pct": round((idx_long / (idx_long + idx_short)) * 100, 2) if (idx_long + idx_short) > 0 else 0,
-                    "stk_long": stk_long,
-                    "stk_short": stk_short,
-                    "stk_net": stk_long - stk_short,
+                tot_idx = idx_long + idx_short
+                long_pct = round((idx_long / tot_idx) * 100.0, 2) if tot_idx > 0 else 50.0
+                hist_by_date[ymd] = {
+                    "Date": ymd,
+                    "Idx_Fut_Long": idx_long,
+                    "Idx_Fut_Short": idx_short,
+                    "Idx_Fut_Net": idx_long - idx_short,
+                    "Idx_Fut_Long_Pct": long_pct,
+                    "Stk_Fut_Net": stk_long - stk_short,
                 }
-        if "FII" in day_data["rows"]:
-            parsed_days.append(day_data)
-        if len(parsed_days) >= 2:
-            break
-        time.sleep(0.5)
+                break
+        time.sleep(0.4)
 
-    if not parsed_days:
+    ordered_dates = sorted(hist_by_date.keys())[-55:]
+    trimmed = [hist_by_date[d] for d in ordered_dates]
+    if not trimmed:
         print("Warning: Could not download Participant OI.")
         return
 
-    cur = parsed_days[0]
-    prev = parsed_days[1] if len(parsed_days) > 1 else None
+    with open(hist_path, "w", newline="", encoding="utf-8") as f:
+        w = csv.DictWriter(
+            f,
+            fieldnames=["Date", "Idx_Fut_Long", "Idx_Fut_Short", "Idx_Fut_Net", "Idx_Fut_Long_Pct", "Stk_Fut_Net"],
+        )
+        w.writeheader()
+        w.writerows(trimmed)
 
-    out = [["Date", "Participant", "Idx_Fut_Long", "Idx_Fut_Short", "Idx_Fut_Net", "Idx_Fut_Long_Pct", "Stk_Fut_Net", "Stk_Fut_Net_1D_Chg"]]
-    for p in ("FII", "DII", "PRO", "CLIENT"):
-        if p not in cur["rows"]:
-            continue
-        c = cur["rows"][p]
-        prev_stk_net = prev["rows"][p]["stk_net"] if (prev and p in prev["rows"]) else c["stk_net"]
-        out.append([
-            cur["date"], p, c["idx_long"], c["idx_short"], c["idx_net"],
-            c["idx_long_pct"], c["stk_net"], round(c["stk_net"] - prev_stk_net, 0)
-        ])
+    cur = trimmed[-1]
+    prior_pcts = [float(x["Idx_Fut_Long_Pct"]) for x in trimmed[:-1] if x.get("Idx_Fut_Long_Pct") not in ("", None)]
+    cur_pct = float(cur["Idx_Fut_Long_Pct"])
+    if len(prior_pcts) >= 5:
+        mu_p = sum(prior_pcts) / len(prior_pcts)
+        var_p = sum((v - mu_p) ** 2 for v in prior_pcts) / (len(prior_pcts) - 1)
+        sd_p = math.sqrt(max(0.0, var_p))
+        z_fii_long = max(-3.0, min(3.0, (cur_pct - mu_p) / sd_p)) if sd_p > 1e-6 else 0.0
+    else:
+        z_fii_long = 0.0
 
+    stk_5d_sum = sum(float(x.get("Stk_Fut_Net", 0.0) or 0.0) for x in trimmed[-5:])
+
+    out = [
+        ["Date", "FII_Idx_Long_Pct", "FII_Idx_Long_Z_55D", "FII_Stk_Fut_Net_5D_Sum", "FII_Idx_Fut_Net"],
+        [cur["Date"], cur_pct, round(z_fii_long, 2), round(stk_5d_sum, 0), cur["Idx_Fut_Net"]],
+    ]
     with open("data/latest_fii_macro.csv", "w", newline="", encoding="utf-8") as f:
         csv.writer(f).writerows(out)
-    print(f"Saved FII Macro Strip for {cur['date']}")
+    print(f"Saved FII Macro Regime Banner feed for {cur['Date']} (Z={round(z_fii_long, 2)})")
 
 
 def download_cash_delivery(valid_dates):
-    target_dates = valid_dates[:20]
+    """Retains up to 85 trading days of cash delivery with TTL_TRD_QTY, DELIV_QTY, and TURNOVER_LACS."""
+    target_dates = valid_dates[:DELIV_RETENTION_DAYS]
     by_symbol = {}
 
     for dt in target_dates:
@@ -837,14 +972,13 @@ def download_cash_delivery(valid_dates):
                 text = raw.decode("utf-8", errors="replace")
                 if "SYMBOL" in text[:300] and "DELIV_PER" in text[:300]:
                     csv_text = text
-                    with open(cache_path, "w", encoding="utf-8") as f:
-                        f.write(csv_text)
-                    time.sleep(0.6)
+                    time.sleep(0.5)
 
         if not csv_text:
             continue
 
         reader = csv.DictReader(io.StringIO(csv_text))
+        day_rows = [["Symbol", "Close", "TTL_TRD_QTY", "DELIV_QTY", "Deliv_Per", "TURNOVER_LACS"]]
         for r in reader:
             cleaned = {k.strip(): (v.strip() if v else "") for k, v in r.items() if k}
             if cleaned.get("SERIES") != "EQ":
@@ -853,13 +987,22 @@ def download_cash_delivery(valid_dates):
             if not sym:
                 continue
             try:
-                close = float(cleaned.get("CLOSE_PRICE", "0"))
-                dp = float(cleaned.get("DELIV_PER", "0"))
+                close = float(cleaned.get("CLOSE_PRICE", "0") or 0.0)
+                trd_q = float(cleaned.get("TTL_TRD_QNTY", cleaned.get("TTL_TRD_QTY", "0")).replace(",", "") or 0.0)
+                deliv_q = float(cleaned.get("DELIV_QTY", "0").replace(",", "") or 0.0)
+                dp = float(cleaned.get("DELIV_PER", "0") or 0.0)
+                turn_l = float(cleaned.get("TURNOVER_LACS", "0").replace(",", "") or 0.0)
             except ValueError:
                 continue
+
+            day_rows.append([sym, round(close, 2), int(round(trd_q)), int(round(deliv_q)), round(dp, 2), round(turn_l, 2)])
             by_symbol.setdefault(sym, []).append((ymd, close, dp))
 
-    keep = {d.strftime("%Y%m%d") for d in valid_dates}
+        if not os.path.exists(cache_path) and len(day_rows) > 10:
+            with open(cache_path, "w", newline="", encoding="utf-8") as f:
+                csv.writer(f).writerows(day_rows)
+
+    keep = {d.strftime("%Y%m%d") for d in target_dates}
     for fname in os.listdir("data/deliv_history"):
         if fname.startswith("deliv_") and fname.endswith(".csv"):
             if fname[6:14] not in keep:
@@ -875,22 +1018,26 @@ def download_cash_delivery(valid_dates):
         d1 = pts[0][2]
         d5_vals = [x[2] for x in pts[:5]]
         d20_vals = [x[2] for x in pts[:20]]
-        d5 = sum(d5_vals) / len(d5_vals) if d5_vals else 0
-        d20 = sum(d20_vals) / len(d20_vals) if d20_vals else 0
+        d5 = sum(d5_vals) / len(d5_vals) if d5_vals else 0.0
+        d20 = sum(d20_vals) / len(d20_vals) if d20_vals else 0.0
         diff = d5 - d20
         out.append([sym, round(latest_close, 2), round(d1, 2), round(d5, 2), round(d20, 2), round(diff, 2)])
 
     with open("data/latest_delivery.csv", "w", newline="", encoding="utf-8") as f:
         csv.writer(f).writerows(out)
-    print(f"Saved Cash Delivery % for {len(out)-1} EQ stocks")
+    print(f"Saved Cash Delivery % ({len(target_dates)}d window) for {len(out)-1} EQ stocks")
 
 
-def download_upcoming_events():
+def download_upcoming_events(valid_dates=None):
     today = datetime.now(IST).date()
-    end_dt = today + timedelta(days=10)
+    end_dt = today + timedelta(days=14)
     from_str = today.strftime("%d-%m-%Y")
     to_str = end_dt.strftime("%d-%m-%Y")
-    out = [["Symbol", "Meeting_Date", "Days_Away", "Purpose"]]
+    out = [["Symbol", "Meeting_Date", "Trading_Days_Away", "Purpose"]]
+    tdays_by_sym = {}
+    ev_dates_by_sym = {}
+
+    trading_set = {d for d in (valid_dates or []) if d >= today}
 
     try:
         session.get("https://www.nseindia.com/companies-listing/corporate-filings-board-meetings", timeout=15)
@@ -901,20 +1048,36 @@ def download_upcoming_events():
             items = r.json()
             seen = set()
             for item in items:
-                sym = str(item.get("bm_symbol", "")).strip()
+                sym = str(item.get("bm_symbol", "")).strip().upper()
                 mdate_str = str(item.get("bm_date", "")).strip()
                 purpose = str(item.get("bm_purpose", "")).strip()
                 if not sym or not mdate_str:
                     continue
                 try:
                     mdt = datetime.strptime(mdate_str, "%d-%b-%Y").date()
-                    days_away = (mdt - today).days
                 except ValueError:
                     continue
-                if 0 <= days_away <= 10 and (sym, mdate_str) not in seen:
+                if mdt < today or mdt > end_dt:
+                    continue
+
+                if trading_set:
+                    td_away = sum(1 for d_t in trading_set if today < d_t <= mdt)
+                else:
+                    # Count Mon-Fri sessions between today and mdt
+                    cur_d = today + timedelta(days=1)
+                    td_away = 0
+                    while cur_d <= mdt:
+                        if cur_d.weekday() < 5:
+                            td_away += 1
+                        cur_d += timedelta(days=1)
+
+                if 0 <= td_away <= 5 and (sym, mdate_str) not in seen:
                     seen.add((sym, mdate_str))
-                    out.append([sym, mdt.strftime("%Y-%m-%d"), days_away, purpose[:80]])
-            print(f"Saved {len(out)-1} upcoming board meetings/events")
+                    out.append([sym, mdt.strftime("%Y-%m-%d"), td_away, purpose[:80]])
+                    tdays_by_sym[sym] = min(tdays_by_sym.get(sym, td_away), td_away)
+
+                ev_dates_by_sym.setdefault(sym, set()).add(mdt.strftime("%Y%m%d"))
+            print(f"Saved {len(out)-1} upcoming board meetings/events (<= 5 trading days)")
         else:
             print(f"NSE Board Meetings API returned {r.status_code}; writing empty events file.")
     except Exception as e:
@@ -923,12 +1086,15 @@ def download_upcoming_events():
     with open("data/latest_events.csv", "w", newline="", encoding="utf-8") as f:
         csv.writer(f).writerows(out)
 
+    return tdays_by_sym, ev_dates_by_sym
+
 
 if __name__ == "__main__":
-    dates = find_latest_and_history_fo(target_trading_days=25)
-    update_modified_pcr_history(dates)
+    dates = find_latest_and_history_fo(target_trading_days=DELIV_RETENTION_DAYS)
+    download_cash_delivery(dates)
+    tdays_ev, ev_dates = download_upcoming_events(dates)
+    deliv_series = _load_delivery_series_by_sym("data", event_dates_by_sym=ev_dates)
+    update_modified_pcr_history(dates, deliv_series_by_sym=deliv_series, trading_days_to_event_by_sym=tdays_ev)
     download_mwpl(dates)
     download_fii_macro(dates)
-    download_cash_delivery(dates)
-    download_upcoming_events()
-    print("All daily NSE EOD feeds updated successfully.")
+    print("All daily NSE EOD feeds (Blocks 1-4 + Macro Banner) updated successfully.")
