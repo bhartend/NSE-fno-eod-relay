@@ -21,6 +21,30 @@ def _median(vals):
     return clean[mid] if len(clean) % 2 == 1 else 0.5 * (clean[mid - 1] + clean[mid])
 
 
+def _percentile_val(vals, q):
+    clean = sorted(float(v) for v in (vals or []) if v is not None and not math.isnan(float(v)))
+    if not clean:
+        return 0.0
+    if len(clean) == 1:
+        return clean[0]
+    pos = _clamp(float(q), 0.0, 1.0) * (len(clean) - 1)
+    lo = int(math.floor(pos))
+    hi = int(math.ceil(pos))
+    if lo == hi:
+        return clean[lo]
+    frac = pos - lo
+    return clean[lo] * (1.0 - frac) + clean[hi] * frac
+
+
+def _winsorize(vals, lo_q=0.05, hi_q=0.95):
+    clean = [float(v) for v in (vals or []) if v is not None and not math.isnan(float(v))]
+    if len(clean) < 4:
+        return clean
+    lo_v = _percentile_val(clean, lo_q)
+    hi_v = _percentile_val(clean, hi_q)
+    return [_clamp(v, lo_v, hi_v) for v in clean]
+
+
 def _stdev(vals, ddof=1):
     clean = [float(v) for v in (vals or []) if v is not None and not math.isnan(float(v))]
     n = len(clean)
@@ -86,7 +110,7 @@ def compute_shared_volatilities(prior_spots_by_sym, today_spots_by_sym):
     """
     Shared daily log vol across all blocks:
       sigma_d = 0.7 * own_20D_daily_log_vol + 0.3 * cross_sectional_median
-      sigma_H = sigma_d * sqrt(21)  (no hard clamp)
+      sigma_H = sigma_d * sqrt(21)
     Returns {sym: {"sigma_d": ..., "sigma_h": ..., "zr_20": ...}}.
     """
     own_vols = {}
@@ -152,10 +176,7 @@ def compute_gaussian_otm_pcr(
     default_lot_size=1.0,
     shared_sigma_h=None,
 ):
-    """
-    Block 1: Volatility-scaled Gaussian distance-weighted OTM option metrics
-    across Near + Next expiries in shares.
-    """
+    """Block 1: Volatility-scaled Gaussian distance-weighted OTM option metrics."""
     spot = float(spot_close or 0.0)
     vol_21d = compute_clamped_vol_21d(prior_spots, spot, shared_sigma_h=shared_sigma_h)
 
@@ -244,7 +265,7 @@ def compute_capital_commitment_block2(
     risk_free_rate=0.065,
     div_yield=0.012,
 ):
-    """Block 2: Capital Commitment (0-100 scale centered at 50)."""
+    """Block 2: Capital Commitment (0-100 scale centered at 50) + Z_Excess_Basis."""
     hist = sorted(
         [r for r in (prior_55d_records or []) if r.get("fut_shares", 0) > 0 and r.get("spot", 0) > 0],
         key=lambda x: str(x.get("date", "")),
@@ -263,6 +284,7 @@ def compute_capital_commitment_block2(
             "Z_20D": 0.0,
             "ZR_5D": 0.0,
             "ZR_20D": 0.0,
+            "Z_Excess_Basis": 0.0,
             "Comp_A_Level": 15.0,
             "Comp_A_Growth": 0.0,
             "Comp_B_Carry": 5.0,
@@ -337,6 +359,20 @@ def compute_capital_commitment_block2(
     else:
         comp_a_growth = growth_raw
 
+    t_years = max(1.0 / 365.0, max(1, dte_val) / 365.0)
+    fair_carry = (risk_free_rate - div_yield) * t_years
+    nf_close = float(near_fut_close or 0.0)
+    obs_basis = ((nf_close / s_t) - 1.0) if (nf_close > 0 and s_t > 0) else 0.0
+    excess_basis = obs_basis - fair_carry
+
+    prior_excess = [
+        (((float(r.get("near_close", 0.0) or 0.0) / float(r["spot"])) - 1.0) - ((risk_free_rate - div_yield) * max(1.0 / 365.0, max(1, int(r.get("dte", 7) or 7)) / 365.0)))
+        for r in hist
+        if float(r.get("near_close", 0.0) or 0.0) > 0 and float(r.get("spot", 0.0) or 0.0) > 0
+    ]
+    eb_sd = _stdev(prior_excess, ddof=1)
+    z_eb = _clamp((excess_basis - _mean(prior_excess)) / eb_sd, -4.0, 4.0) if eb_sd > 1e-6 else 0.0
+
     if dte_val > 7:
         comp_b_carry = 5.0
     else:
@@ -347,20 +383,6 @@ def compute_capital_commitment_block2(
             if int(r.get("dte", 99) or 99) <= 7
         ]
         roll_pctile = _percentile_rank(same_phase_rolls, roll_pct) if same_phase_rolls else roll_pct
-
-        t_years = max(1.0 / 365.0, dte_val / 365.0)
-        fair_carry = (risk_free_rate - div_yield) * t_years
-        nf_close = float(near_fut_close or 0.0)
-        obs_basis = ((nf_close / s_t) - 1.0) if (nf_close > 0 and s_t > 0) else 0.0
-        excess_basis = obs_basis - fair_carry
-
-        prior_excess = [
-            (((float(r.get("near_close", 0.0) or 0.0) / float(r["spot"])) - 1.0) - ((risk_free_rate - div_yield) * max(1.0 / 365.0, int(r.get("dte", 7) or 7) / 365.0)))
-            for r in hist
-            if int(r.get("dte", 99) or 99) <= 7 and float(r.get("near_close", 0.0) or 0.0) > 0 and float(r.get("spot", 0.0) or 0.0) > 0
-        ]
-        eb_sd = _stdev(prior_excess, ddof=1)
-        z_eb = _clamp((excess_basis - _mean(prior_excess)) / eb_sd, -3.0, 3.0) if eb_sd > 1e-6 else 0.0
         comp_b_carry = 5.0 * roll_pctile + 5.0 * _clamp(z_eb / 2.0, 0.0, 1.0)
 
     if ban_flag == "BAN":
@@ -387,6 +409,7 @@ def compute_capital_commitment_block2(
         "Z_20D": round(z20, 2),
         "ZR_5D": round(zr5, 2),
         "ZR_20D": round(zr20, 2),
+        "Z_Excess_Basis": round(z_eb, 3),
         "Comp_A_Level": round(comp_a_level, 2),
         "Comp_A_Growth": round(comp_a_growth, 2),
         "Comp_B_Carry": round(comp_b_carry, 2),
@@ -402,7 +425,6 @@ def compute_capital_commitment_block2(
 
 
 def _put_proximity_band(d_put):
-    """0 below 0.3 sigma, ramps to 1 at 0.5 sigma, stays 1 until 1.5 sigma, fades to 0 by 2.5 sigma."""
     if d_put < 0.3:
         return 0.0
     if d_put < 0.5:
@@ -415,10 +437,6 @@ def _put_proximity_band(d_put):
 
 
 def _bucket_otm_notional(opt_rows, spot, sigma_h, side, bin_width=0.25, max_z=3.0):
-    """
-    Buckets OTM notional OI (OI * lot * spot) into 0.25*sigma_H bins within [-3*sigma_H, +3*sigma_H].
-    Returns list of dicts sorted by bucket index.
-    """
     if spot <= 0 or sigma_h <= 1e-6 or not opt_rows:
         return []
     bins = {}
@@ -459,10 +477,6 @@ def _bucket_otm_notional(opt_rows, spot, sigma_h, side, bin_width=0.25, max_z=3.
 
 
 def _estimate_atm_skew_and_ivr(near_opts, next_opts, spot, sigma_h, dte, prior_55d_skew_ivr=None):
-    """
-    Estimates ATM call-put IV difference & 55D IV rank from liquid near-ATM strikes
-    within +/-0.5*sigma_H. Uses Next if DTE <= 7.
-    """
     pool = next_opts if (int(dte or 0) <= 7 and next_opts) else near_opts
     if spot <= 0 or sigma_h <= 1e-6 or not pool:
         return {"skew_diff": None, "atm_iv": None, "ivr_55": 0.5, "thin_iv": True}
@@ -525,12 +539,7 @@ def compute_option_walls_skew_block3(
     active_otm_notional_today=0.0,
     prior_55d_otm_notionals=None,
 ):
-    """
-    Block 3: Option Walls, Headroom & Volatility Skew (0-100 scale centered at 50).
-      Raw = 50 + A + B + C
-      A in [-20, +20], B in [-20, +20], C in [-10, +10]
-      Block3 = 50 + lambda * (Raw - 50), where lambda = min(1, Liq / 0.20)
-    """
+    """Block 3: Option Walls, Headroom & Volatility Skew (0-100 scale centered at 50)."""
     s_t = max(0.0, float(spot_today or 0.0))
     sig_h = max(1e-4, float(shared_sigma_h or 0.06))
     dte_val = int(dte or 0)
@@ -667,8 +676,138 @@ def compute_option_walls_skew_block3(
     }
 
 
+def compute_cash_delivery_block4(
+    deliv_history_rows,
+    spot_today,
+    spot_5d_ago,
+    shared_sigma_d,
+    z_excess_basis=0.0,
+    fut_z_5d=0.0,
+    allow_low_deliv_down_bonus=True,
+    exclude_events_from_baseline=True,
+):
+    """
+    Revised Block 4: Cash Delivery & Spot Direction Confirmation (0-100 scale centered at 50).
+      - Expects deliv_history_rows sorted chronologically up to today (latest 5 rows = 5D VW window).
+      - Baseline window: sessions t-60 to t-6 (up to 55 sessions), excluding expiry (dte <= 1),
+        event/rebalance days (when exclude_events_from_baseline=True), and winsorizing [5%, 95%].
+      - Signal: Z = clip((Deliv_5D_VW - mu) / (sigma / sqrt(5)), -3, 3)
+      - Direction: Dir = clip(zr_5, -1, 1), where zr_5 = ln(S_t / S_{t-5}) / (sigma_d * sqrt(5))
+      - Component A: 40 * Dir * clip(Z / 2, -1, 1)
+        If allow_low_deliv_down_bonus is False, zero out positive A when zr_5 < 0.
+      - Arbitrage check: if Z_Excess_Basis > 1.5 and fut_z_5d > 0, halve positive A and set ARB_RISK.
+      - Damper: lambda4 = min(1, n_valid / 40) * min(1, TurnoverRatio_5D / 0.20).
+        If n_valid < 40, output Block4 = 50.0 with NO_DELIV flag.
+    """
+    rows = sorted(
+        [r for r in (deliv_history_rows or []) if str(r.get("date", ""))],
+        key=lambda x: str(x.get("date", "")),
+    )
+
+    if len(rows) < 5:
+        return {
+            "Deliv_5D_VW": 0.0,
+            "Deliv_Z": 0.0,
+            "Dir_5D": 0.0,
+            "Comp_A_Deliv": 0.0,
+            "Lambda4_Damper": 0.0,
+            "Block4_Score": 50.0,
+            "No_Deliv_Flag": True,
+            "Arb_Risk_Flag": False,
+            "Valid_Sessions": 0,
+        }
+
+    last5 = rows[-5:]
+    sum_deliv_qty = sum(max(0.0, float(r.get("deliv_qty", 0.0) or 0.0)) for r in last5)
+    sum_trd_qty = sum(max(0.0, float(r.get("trd_qty", 0.0) or 0.0)) for r in last5)
+    if sum_trd_qty > 0 and sum_deliv_qty > 0:
+        deliv_5d_vw = _clamp((sum_deliv_qty / sum_trd_qty) * 100.0, 0.0, 100.0)
+    else:
+        deliv_5d_vw = _mean([float(r.get("deliv_per", 0.0) or 0.0) for r in last5])
+
+    # Baseline candidates: sessions strictly prior to the last 5 days, up to 55 sessions (t-60 .. t-6)
+    prior_pool = rows[:-5][-55:]
+    clean_deliv_vals = []
+    baseline_turnovers = []
+
+    for r in prior_pool:
+        is_exp = bool(r.get("is_expiry", False))
+        is_rebal = bool(r.get("is_rebalance", False))
+        is_evt = bool(r.get("is_event", False)) if exclude_events_from_baseline else False
+        if is_exp or is_rebal or is_evt:
+            continue
+        dp = float(r.get("deliv_per", 0.0) or 0.0)
+        if dp > 0.0:
+            clean_deliv_vals.append(dp)
+        tv = float(r.get("turnover", 0.0) or 0.0)
+        if tv > 0.0:
+            baseline_turnovers.append(tv)
+
+    n_valid = len(clean_deliv_vals)
+    last5_turnovers = [float(r.get("turnover", 0.0) or 0.0) for r in last5 if float(r.get("turnover", 0.0) or 0.0) > 0]
+    med_turnover = _median(baseline_turnovers)
+    mean5_turnover = _mean(last5_turnovers)
+    turnover_ratio = (mean5_turnover / med_turnover) if (med_turnover > 0 and mean5_turnover > 0) else 1.0
+
+    if n_valid < 40:
+        return {
+            "Deliv_5D_VW": round(deliv_5d_vw, 2),
+            "Deliv_Z": 0.0,
+            "Dir_5D": 0.0,
+            "Comp_A_Deliv": 0.0,
+            "Lambda4_Damper": 0.0,
+            "Block4_Score": 50.0,
+            "No_Deliv_Flag": True,
+            "Arb_Risk_Flag": False,
+            "Valid_Sessions": n_valid,
+        }
+
+    wins_deliv = _winsorize(clean_deliv_vals, 0.05, 0.95)
+    mu_d = _mean(wins_deliv)
+    sd_d = _stdev(wins_deliv, ddof=1)
+    denom_5d = (sd_d / math.sqrt(5.0)) if sd_d > 1e-6 else 1.0
+    z_deliv = _clamp((deliv_5d_vw - mu_d) / denom_5d, -3.0, 3.0)
+
+    s_t = float(spot_today or 0.0)
+    s_5 = float(spot_5d_ago or 0.0)
+    sig_d = max(1e-5, float(shared_sigma_d or 0.015))
+    if s_t > 0.0 and s_5 > 0.0:
+        zr_5 = _clamp(math.log(s_t / s_5) / (sig_d * math.sqrt(5.0)), -5.0, 5.0)
+    else:
+        zr_5 = 0.0
+
+    dir_5d = _clamp(zr_5, -1.0, 1.0)
+    comp_a = 40.0 * dir_5d * _clamp(z_deliv / 2.0, -1.0, 1.0)
+
+    # Testable interaction: low delivery on falling price can score mildly positive via Dir * Z when Z < 0 and Dir < 0.
+    # If disabled, zero out positive A when price direction is negative.
+    if not allow_low_deliv_down_bonus and dir_5d < 0.0 and comp_a > 0.0:
+        comp_a = 0.0
+
+    arb_risk = (float(z_excess_basis or 0.0) > 1.5) and (float(fut_z_5d or 0.0) > 0.0)
+    if arb_risk and comp_a > 0.0:
+        comp_a *= 0.5
+
+    comp_a = _clamp(comp_a, -40.0, 40.0)
+    raw_block4 = _clamp(50.0 + comp_a, 10.0, 90.0)
+
+    lam4 = min(1.0, n_valid / 40.0) * min(1.0, turnover_ratio / 0.20)
+    final_block4 = 50.0 + lam4 * (raw_block4 - 50.0)
+
+    return {
+        "Deliv_5D_VW": round(deliv_5d_vw, 2),
+        "Deliv_Z": round(z_deliv, 2),
+        "Dir_5D": round(dir_5d, 2),
+        "Comp_A_Deliv": round(comp_a, 2),
+        "Lambda4_Damper": round(lam4, 3),
+        "Block4_Score": round(final_block4, 1),
+        "No_Deliv_Flag": False,
+        "Arb_Risk_Flag": arb_risk,
+        "Valid_Sessions": n_valid,
+    }
+
+
 def _cross_sectional_percentiles(vals_by_sym):
-    """Converts {sym: score} into daily cross-sectional percentile ranks in [0, 100]."""
     valid = [(k, float(v)) for k, v in vals_by_sym.items() if v is not None and not math.isnan(float(v))]
     n = len(valid)
     if n == 0:
@@ -693,19 +832,15 @@ def compute_daily_composite_scores(
     ic_weights_hint=None,
 ):
     """
-    Combines Block 1 (oriented), Block 2, and Block 3 via daily cross-sectional
-    percentile ranks across the active universe:
-      - Start at 1/3 each; cap Block 3 weight at 0.25 until wall test passes
-      - Blend partial step (default 50%) toward rank-IC weights if provided
+    Combines Blocks 1-4 via daily cross-sectional percentile ranks:
+      - Base weights: 0.30 / 0.30 / 0.20 / 0.20 (Block 3 capped at 0.20 until wall test passes)
+      - Blend partial step toward rank-IC weights if provided
       - Cap at 60 if Block 2 Penalty P >= 10
-      - BAN names censored
-      - If event within <= 5 days: Composite = 50 + 0.5 * (Composite - 50) and flag EVENT
+      - If event within <= 5 trading days: Composite = 50 + 0.5 * (Composite - 50) and flag EVENT
     """
     ev_map = days_to_event_by_sym or {}
 
-    b1_raw = {}
-    b2_raw = {}
-    b3_raw = {}
+    b1_raw, b2_raw, b3_raw, b4_raw = {}, {}, {}, {}
     for item in (stock_metrics_list or []):
         sym = str(item.get("Symbol", "")).strip().upper()
         if not sym:
@@ -718,35 +853,41 @@ def compute_daily_composite_scores(
         b1_raw[sym] = oriented_b1
         b2_raw[sym] = float(item.get("Capital_Commitment_Score", 50.0) or 50.0)
         b3_raw[sym] = float(item.get("Block3_Score", 50.0) or 50.0)
+        b4_raw[sym] = float(item.get("Block4_Score", 50.0) or 50.0)
 
     p1 = _cross_sectional_percentiles(b1_raw)
     p2 = _cross_sectional_percentiles(b2_raw)
     p3 = _cross_sectional_percentiles(b3_raw)
+    p4 = _cross_sectional_percentiles(b4_raw)
 
-    w1, w2, w3 = (1.0 / 3.0), (1.0 / 3.0), (1.0 / 3.0)
-    if not wall_test_passed:
-        w3 = 0.25
-        rem = 0.75
-        w1 = rem * 0.5
-        w2 = rem * 0.5
+    w1, w2, w3, w4 = 0.30, 0.30, 0.20, 0.20
+    if not wall_test_passed and w3 > 0.20:
+        excess = w3 - 0.20
+        w3 = 0.20
+        denom = max(1e-9, w1 + w2 + w4)
+        w1 += excess * (w1 / denom)
+        w2 += excess * (w2 / denom)
+        w4 += excess * (w4 / denom)
 
-    if ic_weights_hint and len(ic_weights_hint) == 3:
-        h1, h2, h3 = [max(0.0, float(x)) for x in ic_weights_hint]
-        s_h = h1 + h2 + h3
+    if ic_weights_hint and len(ic_weights_hint) == 4:
+        hs = [max(0.0, float(x)) for x in ic_weights_hint]
+        s_h = sum(hs)
         if s_h > 0:
-            h1, h2, h3 = h1 / s_h, h2 / s_h, h3 / s_h
+            h1, h2, h3, h4 = [x / s_h for x in hs]
             alpha = _clamp(float(shrink_toward_equal_ic or 0.0), 0.0, 1.0)
             w1 = (1.0 - alpha) * w1 + alpha * h1
             w2 = (1.0 - alpha) * w2 + alpha * h2
             w3 = (1.0 - alpha) * w3 + alpha * h3
-            if not wall_test_passed and w3 > 0.25:
-                excess = w3 - 0.25
-                w3 = 0.25
-                denom = max(1e-9, w1 + w2)
+            w4 = (1.0 - alpha) * w4 + alpha * h4
+            if not wall_test_passed and w3 > 0.20:
+                excess = w3 - 0.20
+                w3 = 0.20
+                denom = max(1e-9, w1 + w2 + w4)
                 w1 += excess * (w1 / denom)
                 w2 += excess * (w2 / denom)
-            tot_w = w1 + w2 + w3
-            w1, w2, w3 = w1 / tot_w, w2 / tot_w, w3 / tot_w
+                w4 += excess * (w4 / denom)
+            tot_w = w1 + w2 + w3 + w4
+            w1, w2, w3, w4 = w1 / tot_w, w2 / tot_w, w3 / tot_w, w4 / tot_w
 
     results = {}
     for item in (stock_metrics_list or []):
@@ -756,8 +897,9 @@ def compute_daily_composite_scores(
         r1 = p1.get(sym, 50.0)
         r2 = p2.get(sym, 50.0)
         r3 = p3.get(sym, 50.0)
+        r4 = p4.get(sym, 50.0)
 
-        comp = w1 * r1 + w2 * r2 + w3 * r3
+        comp = w1 * r1 + w2 * r2 + w3 * r3 + w4 * r4
         pen_p = float(item.get("Penalty_P", 0.0) or 0.0)
         ban_flag = str(item.get("Ban_Flag", "NORMAL") or "NORMAL").upper()
         capped = False
@@ -780,11 +922,16 @@ def compute_daily_composite_scores(
             flags.append("EVENT")
         if item.get("Thin_IV_Flag"):
             flags.append("THIN_IV")
+        if item.get("No_Deliv_Flag"):
+            flags.append("NO_DELIV")
+        if item.get("Arb_Risk_Flag"):
+            flags.append("ARB_RISK")
 
         results[sym] = {
             "Pctl_Block1": r1,
             "Pctl_Block2": r2,
             "Pctl_Block3": r3,
+            "Pctl_Block4": r4,
             "Composite_Score": round(_clamp(comp, 0.0, 100.0), 1),
             "Unwinding_Cap_60": capped,
             "Event_Flag": event_flag,
@@ -795,10 +942,6 @@ def compute_daily_composite_scores(
 
 
 def run_put_wall_breach_test(records_by_sym, horizons=(5, 20)):
-    """
-    Wall validation test: buckets by d_put and measures how often close falls
-    below Put_Wall_K within 5D and 20D versus unconditional rate.
-    """
     buckets = {
         "d_put < 0.3": [],
         "0.3 <= d_put < 0.5": [],
@@ -895,6 +1038,11 @@ def upsert_and_export_3y_history(
         "Comp_B_CallRoom",
         "Comp_C_Skew",
         "Block3_Score",
+        "Deliv_5D_VW",
+        "Deliv_Z",
+        "Dir_5D",
+        "Lambda4_Damper",
+        "Block4_Score",
         "Composite_Score",
         "Flags",
     ]
