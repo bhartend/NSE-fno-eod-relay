@@ -237,7 +237,7 @@ def median_or_zero(vals):
     return float(statistics.median(clean)) if clean else 0.0
 
 
-def build_matrix_rows(meta_headers, matrix_dict, chronological_dates, max_weeks, include_parent=False):
+def build_matrix_rows(meta_headers, matrix_dict, chronological_dates, max_weeks, include_parent=False, include_industry=False):
     selected_dates = chronological_dates[-max_weeks:]
     display_dates = list(reversed(selected_dates))
     headers = meta_headers + ["Latest", "4W Δ", "12W Δ", "Wks ≥ 70"] + display_dates
@@ -255,7 +255,15 @@ def build_matrix_rows(meta_headers, matrix_dict, chronological_dates, max_weeks,
         wks_70 = sum(1 for v in chrono_vals if v >= 70)
         date_cells = [scores_by_dt.get(dt, "") for dt in display_dates]
 
-        meta = [key, entry["parent"]] if include_parent else [key]
+        if include_parent and include_industry:
+            meta = [key, entry["parent"], entry.get("industry", "Unclassified")]
+        elif include_parent:
+            meta = [key, entry["parent"]]
+        elif include_industry:
+            meta = [key, entry.get("industry", "Unclassified")]
+        else:
+            meta = [key]
+
         rows_with_sort.append((
             latest if latest != "" else -1,
             meta + [latest, slope_4w, slope_12w, wks_70] + date_cells,
@@ -372,8 +380,11 @@ def main():
             ])
 
             cls = class_map.get(sym, {"sector": "Unclassified", "industry": "Unclassified"})
-            stk_entry = stk_matrix.setdefault(sym, {"parent": cls["sector"], "scores": {}})
+            stk_entry = stk_matrix.setdefault(
+                sym, {"parent": cls["sector"], "industry": cls["industry"], "scores": {}}
+            )
             stk_entry["parent"] = cls["sector"]
+            stk_entry["industry"] = cls["industry"]
             stk_entry["scores"][wk_iso] = score
 
             week_stocks.append({
@@ -429,7 +440,14 @@ def main():
 
     sec_csv = build_matrix_rows(["Sector"], sec_matrix, scored_weeks, 52, include_parent=False)
     ind_csv = build_matrix_rows(["Industry", "Parent Sector"], ind_matrix, scored_weeks, 52, include_parent=True)
-    stk_csv = build_matrix_rows(["Symbol", "Sector"], stk_matrix, scored_weeks, 52, include_parent=False)
+    stk_csv = build_matrix_rows(
+        ["Symbol", "Sector", "Industry"],
+        stk_matrix,
+        scored_weeks,
+        52,
+        include_parent=False,
+        include_industry=True,
+    )
 
     with open("data/weekly_score_sector.csv", "w", newline="", encoding="utf-8") as f:
         csv.writer(f).writerows(sec_csv)
