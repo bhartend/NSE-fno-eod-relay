@@ -1,6 +1,5 @@
 import csv
 import io
-import math
 import os
 import statistics
 import time
@@ -13,6 +12,12 @@ HEADERS = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36",
     "Accept": "*/*",
     "Referer": "https://www.nseindia.com/",
+}
+
+# Map legacy / renamed symbols to their current active NSE symbol
+SYMBOL_ALIASES: dict[str, str] = {
+    "ICICIPRULI": "ICICILIFE",
+    "LTIM": "LTM",
 }
 
 os.makedirs("data", exist_ok=True)
@@ -112,11 +117,47 @@ def load_classification_map(path="data/nse_classification.csv"):
                 continue
             sector = str(row.get(sec_col, "") or "").strip() if sec_col else ""
             industry = str(row.get(ind_col, "") or "").strip() if ind_col else ""
-            mapping[sym] = {
-                "sector": sector or "Unclassified",
-                "industry": industry or "Unclassified",
-            }
+            if sector and sector != "Unclassified" and industry and industry != "Unclassified":
+                mapping[sym] = {"sector": sector, "industry": industry}
+
+    # Ensure renamed/alias symbols inherit valid classification from their target or vice versa
+    for old_sym, new_sym in SYMBOL_ALIASES.items():
+        old_val = mapping.get(old_sym)
+        new_val = mapping.get(new_sym)
+        if new_val and not old_val:
+            mapping[old_sym] = dict(new_val)
+        elif old_val and not new_val:
+            mapping[new_sym] = dict(old_val)
+        elif new_val:
+            mapping[old_sym] = dict(new_val)
+
     return mapping
+
+
+def get_symbol_classification(sym, class_map):
+    target = SYMBOL_ALIASES.get(sym, sym)
+    for candidate in (sym, target):
+        entry = class_map.get(candidate)
+        if entry:
+            sec = (entry.get("sector") or "").strip()
+            ind = (entry.get("industry") or "").strip()
+            if sec and sec != "Unclassified" and ind and ind != "Unclassified":
+                return {"sector": sec, "industry": ind}
+
+    # Built-in safety net for known renamed/new F&O tickers
+    known_defaults = {
+        "ICICIPRULI": {"sector": "Financial Services", "industry": "Life Insurance"},
+        "ICICILIFE": {"sector": "Financial Services", "industry": "Life Insurance"},
+        "LTIM": {"sector": "Information Technology", "industry": "IT Services & Consulting"},
+        "LTM": {"sector": "Information Technology", "industry": "IT Services & Consulting"},
+        "VMM": {"sector": "Consumer Services", "industry": "Diversified Retail"},
+        "FORCEMOT": {"sector": "Automobile and Auto Components", "industry": "Passenger Vehicles"},
+        "ENRIN": {"sector": "Capital Goods", "industry": "Heavy Electrical Equipment"},
+    }
+    return known_defaults.get(sym) or known_defaults.get(target) or {
+        "sector": "Unclassified",
+        "industry": "Unclassified",
+    }
 
 
 def parse_fo_snapshot(csv_text):
@@ -287,9 +328,13 @@ def main():
         delivs.append(fetch_delivery_for_date(trade_dt))
         time.sleep(0.2)
 
+    latest_snap = snaps[-1][2] if snaps else {}
+    latest_fno_syms = {k for k in latest_snap.keys() if k != "__NIFTY__"}
+
     out_rows = [[
         "Week_Date", "Symbol", "Stock_Score", "Is_Bullish",
-        "OI_20D_Delta", "Price_20D_Delta", "OI_PCR", "PCR_5D_Delta", "Confirmation_Tag"
+        "OI_20D_Delta", "Price_20D_Delta", "OI_PCR", "PCR_5D_Delta", "Confirmation_Tag",
+        "FnO_Status"
     ]]
 
     sec_matrix = {}
@@ -373,13 +418,15 @@ def main():
                 tag = "CAPPED / CALL WALL"
 
             is_bull = 1 if ((reg20 in ("Long Buildup", "Short Covering") or pr_20d > 2) and tag == "CONFIRMED") else 0
+            fno_status = "ACTIVE" if sym in latest_fno_syms else "EXITED_FNO"
 
             out_rows.append([
                 ymd, sym, score, is_bull,
-                round(oi_20d, 2), round(pr_20d, 2), round(d["pcr"], 2), round(pcr_5d, 2), tag
+                round(oi_20d, 2), round(pr_20d, 2), round(d["pcr"], 2), round(pcr_5d, 2), tag,
+                fno_status
             ])
 
-            cls = class_map.get(sym, {"sector": "Unclassified", "industry": "Unclassified"})
+            cls = get_symbol_classification(sym, class_map)
             stk_entry = stk_matrix.setdefault(
                 sym, {"parent": cls["sector"], "industry": cls["industry"], "scores": {}}
             )
