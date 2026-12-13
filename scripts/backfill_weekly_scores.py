@@ -2,6 +2,7 @@ import csv
 import io
 import math
 import os
+import statistics
 import time
 import zipfile
 from datetime import datetime, timedelta, timezone
@@ -40,8 +41,8 @@ def extract_first_csv(zip_bytes):
         return None
 
 
-def get_weekly_fridays(num_weeks=56):
-    """Find the latest valid trading day (Fri/Thu/Wed) for each of the past num_weeks."""
+def get_weekly_fridays(num_weeks=60):
+    """Find the latest valid trading day (Fri/Thu/Wed/Tue) for each of the past num_weeks."""
     today = datetime.now(IST).date()
     days_since_fri = (today.weekday() - 4) % 7
     last_fri = today - timedelta(days=days_since_fri)
@@ -58,8 +59,8 @@ def get_weekly_fridays(num_weeks=56):
             if raw:
                 csv_text = extract_first_csv(raw)
                 if csv_text and "FinInstrmTp" in csv_text[:500]:
-                    found = (ymd, dt, csv_text)
-                    print(f"[{len(weekly_data)+1}/{num_weeks}] Fetched F&O Bhavcopy for {ymd}")
+                    found = (ymd, target_fri, dt, csv_text)
+                    print(f"[{len(weekly_data)+1}/{num_weeks}] Fetched F&O Bhavcopy for {ymd} (week of {target_fri})")
                     time.sleep(0.35)
                     break
         if found:
@@ -84,12 +85,38 @@ def fetch_delivery_for_date(dt):
         cleaned = {k.strip(): (v.strip() if v else "") for k, v in r.items() if k}
         if cleaned.get("SERIES") != "EQ":
             continue
-        sym = cleaned.get("SYMBOL", "")
+        sym = cleaned.get("SYMBOL", "").strip().upper()
         try:
             out[sym] = float(cleaned.get("DELIV_PER", "0"))
         except ValueError:
             pass
     return out
+
+
+def load_classification_map(path="data/nse_classification.csv"):
+    mapping = {}
+    if not os.path.exists(path):
+        return mapping
+    with open(path, "r", encoding="utf-8", errors="replace") as f:
+        reader = csv.DictReader(f)
+        if not reader.fieldnames:
+            return mapping
+        fields = {fn.strip().lower(): fn for fn in reader.fieldnames if fn}
+        sym_col = fields.get("symbol") or fields.get("tckrsymb") or reader.fieldnames[0]
+        sec_col = fields.get("sector")
+        ind_col = fields.get("industry")
+
+        for row in reader:
+            sym = str(row.get(sym_col, "") or "").strip().upper()
+            if not sym:
+                continue
+            sector = str(row.get(sec_col, "") or "").strip() if sec_col else ""
+            industry = str(row.get(ind_col, "") or "").strip() if ind_col else ""
+            mapping[sym] = {
+                "sector": sector or "Unclassified",
+                "industry": industry or "Unclassified",
+            }
+    return mapping
 
 
 def parse_fo_snapshot(csv_text):
@@ -116,7 +143,7 @@ def parse_fo_snapshot(csv_text):
         if len(r) <= max(idx.values()):
             continue
         inst = r[idx["inst"]].strip()
-        sym = r[idx["sym"]].strip()
+        sym = r[idx["sym"]].strip().upper()
         if inst == "IDF" and sym == "NIFTY" and nifty_close == 0:
             try:
                 nifty_close = float(r[idx["spot"]] or r[idx["close"]] or 0)
@@ -205,16 +232,51 @@ def clamp(v, lo, hi):
     return max(lo, min(hi, v))
 
 
+def median_or_zero(vals):
+    clean = [float(x) for x in vals if x is not None]
+    return float(statistics.median(clean)) if clean else 0.0
+
+
+def build_matrix_rows(meta_headers, matrix_dict, chronological_dates, max_weeks, include_parent=False):
+    selected_dates = chronological_dates[-max_weeks:]
+    display_dates = list(reversed(selected_dates))
+    headers = meta_headers + ["Latest", "4W Δ", "12W Δ", "Wks ≥ 70"] + display_dates
+    rows_with_sort = []
+
+    for key, entry in matrix_dict.items():
+        scores_by_dt = entry["scores"]
+        chrono_vals = [scores_by_dt[dt] for dt in selected_dates if dt in scores_by_dt]
+        n = len(chrono_vals)
+        latest = chrono_vals[-1] if n > 0 else ""
+        slope_4w = round(latest - chrono_vals[-4], 2) if n >= 4 and latest != "" else 0
+        slope_12w = round(latest - chrono_vals[-12], 2) if n >= 12 and latest != "" else (
+            round(latest - chrono_vals[0], 2) if n >= 2 and latest != "" else 0
+        )
+        wks_70 = sum(1 for v in chrono_vals if v >= 70)
+        date_cells = [scores_by_dt.get(dt, "") for dt in display_dates]
+
+        meta = [key, entry["parent"]] if include_parent else [key]
+        rows_with_sort.append((
+            latest if latest != "" else -1,
+            meta + [latest, slope_4w, slope_12w, wks_70] + date_cells,
+        ))
+
+    rows_with_sort.sort(key=lambda x: x[0], reverse=True)
+    return [headers] + [r[1] for r in rows_with_sort]
+
+
 def main():
-    weekly_raw = get_weekly_fridays(num_weeks=56)
+    weekly_raw = get_weekly_fridays(num_weeks=60)
     if len(weekly_raw) < 10:
         raise RuntimeError("Not enough historical weekly F&O files downloaded.")
 
+    class_map = load_classification_map("data/nse_classification.csv")
+
     snaps = []
     delivs = []
-    for ymd, dt, csv_text in weekly_raw:
-        snaps.append((ymd, parse_fo_snapshot(csv_text)))
-        delivs.append(fetch_delivery_for_date(dt))
+    for ymd, fri_dt, trade_dt, csv_text in weekly_raw:
+        snaps.append((ymd, fri_dt.strftime("%Y-%m-%d"), parse_fo_snapshot(csv_text)))
+        delivs.append(fetch_delivery_for_date(trade_dt))
         time.sleep(0.2)
 
     out_rows = [[
@@ -222,18 +284,26 @@ def main():
         "OI_20D_Delta", "Price_20D_Delta", "OI_PCR", "PCR_5D_Delta", "Confirmation_Tag"
     ]]
 
+    sec_matrix = {}
+    ind_matrix = {}
+    stk_matrix = {}
+    scored_weeks = []
+
     start_idx = max(4, len(snaps) - 52)
     for i in range(start_idx, len(snaps)):
-        ymd, cur = snaps[i]
-        _, prev1 = snaps[i - 1]
-        _, prev4 = snaps[i - 4]
-        _, prev8 = snaps[max(0, i - 8)]
+        ymd, wk_iso, cur = snaps[i]
+        scored_weeks.append(wk_iso)
+
+        _, _, prev1 = snaps[i - 1]
+        _, _, prev4 = snaps[i - 4]
+        _, _, prev8 = snaps[max(0, i - 8)]
 
         nifty_now = cur.get("__NIFTY__", 0)
         nifty_8w = prev8.get("__NIFTY__", 0)
         nifty_ret = ((nifty_now - nifty_8w) / nifty_8w) * 100.0 if nifty_8w > 0 else 0.0
 
         deliv_cur = delivs[i]
+        week_stocks = []
 
         for sym, d in sorted(cur.items()):
             if sym == "__NIFTY__":
@@ -301,9 +371,77 @@ def main():
                 round(oi_20d, 2), round(pr_20d, 2), round(d["pcr"], 2), round(pcr_5d, 2), tag
             ])
 
+            cls = class_map.get(sym, {"sector": "Unclassified", "industry": "Unclassified"})
+            stk_entry = stk_matrix.setdefault(sym, {"parent": cls["sector"], "scores": {}})
+            stk_entry["parent"] = cls["sector"]
+            stk_entry["scores"][wk_iso] = score
+
+            week_stocks.append({
+                "sym": sym,
+                "sector": cls["sector"],
+                "industry": cls["industry"],
+                "is_bull": is_bull,
+                "tag": tag,
+                "oi_20d": oi_20d,
+                "pr_20d": pr_20d,
+                "pcr": d["pcr"],
+                "pcr_5d": pcr_5d,
+                "deliv": dp,
+            })
+
+        for group_key, target_mat, include_parent in [
+            ("sector", sec_matrix, False),
+            ("industry", ind_matrix, True),
+        ]:
+            grouped = {}
+            for s in week_stocks:
+                gk = s[group_key] or "Unclassified"
+                grouped.setdefault(gk, {"parent": s["sector"], "items": []})["items"].append(s)
+
+            for gk, gdata in grouped.items():
+                items = gdata["items"]
+                cnt = len(items)
+                breadth_pct = (sum(1 for x in items if x["is_bull"]) / cnt) * 100.0 if cnt > 0 else 0.0
+                med_oi_20d = median_or_zero([x["oi_20d"] for x in items])
+                med_pr_20d = median_or_zero([x["pr_20d"] for x in items])
+                dom_reg = classify_regime(med_pr_20d, med_oi_20d)
+                med_pcr = median_or_zero([x["pcr"] for x in items])
+                med_pcr_5d = median_or_zero([x["pcr_5d"] for x in items])
+                leader_density = (sum(1 for x in items if x["tag"] == "CONFIRMED") / cnt) * 100.0 if cnt > 0 else 0.0
+                deliv_vals = [x["deliv"] for x in items if x["deliv"] > 0]
+                avg_deliv = statistics.mean(deliv_vals) if deliv_vals else 35.0
+
+                p_breadth = clamp((breadth_pct / 100.0) * 18.0, 0.0, 18.0) + 6.0
+                reg_pts = {"Long Buildup": 15, "Short Covering": 11, "NEUTRAL": 6, "Long Unwinding": 2, "Short Buildup": 0}.get(dom_reg, 6)
+                p_fut = reg_pts + clamp(5.0 + (med_oi_20d / 4.0), 0.0, 10.0)
+                pcr_pts = 12 if (0.70 <= med_pcr <= 1.25) else (8 if med_pcr >= 0.55 else 4)
+                p_opt = pcr_pts + clamp(4.0 + (med_pcr_5d * 40.0), 0.0, 8.0)
+                p_leader = clamp((leader_density / 50.0) * 15.0, 0.0, 15.0)
+                p_health = 5.0 + clamp((avg_deliv - 25.0) / 8.0, 0.0, 5.0)
+
+                g_score = round(p_breadth + p_fut + p_opt + p_leader + p_health)
+                g_entry = target_mat.setdefault(gk, {"parent": gdata["parent"], "scores": {}})
+                g_entry["parent"] = gdata["parent"]
+                g_entry["scores"][wk_iso] = g_score
+
     with open("data/backfill_weekly_stocks.csv", "w", newline="", encoding="utf-8") as f:
         csv.writer(f).writerows(out_rows)
-    print(f"Backfill complete: wrote {len(out_rows)-1} weekly stock-score rows.")
+
+    sec_csv = build_matrix_rows(["Sector"], sec_matrix, scored_weeks, 52, include_parent=False)
+    ind_csv = build_matrix_rows(["Industry", "Parent Sector"], ind_matrix, scored_weeks, 52, include_parent=True)
+    stk_csv = build_matrix_rows(["Symbol", "Sector"], stk_matrix, scored_weeks, 52, include_parent=False)
+
+    with open("data/weekly_score_sector.csv", "w", newline="", encoding="utf-8") as f:
+        csv.writer(f).writerows(sec_csv)
+    with open("data/weekly_score_industry.csv", "w", newline="", encoding="utf-8") as f:
+        csv.writer(f).writerows(ind_csv)
+    with open("data/weekly_score_stocks.csv", "w", newline="", encoding="utf-8") as f:
+        csv.writer(f).writerows(stk_csv)
+
+    print(
+        f"Backfill complete: {len(scored_weeks)} weeks across "
+        f"{len(sec_matrix)} sectors, {len(ind_matrix)} industries, and {len(stk_matrix)} stocks."
+    )
 
 
 if __name__ == "__main__":
