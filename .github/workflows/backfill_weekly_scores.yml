@@ -22,9 +22,6 @@ jobs:
       - name: Install dependencies
         run: pip install requests
 
-      - name: Auto-Populate NSE Classification
-        run: python scripts/update_classification.py
-
       - name: Run 52-Week Historical Backfill
         run: python scripts/backfill_weekly_scores.py
 
@@ -32,6 +29,6 @@ jobs:
         run: |
           git config --local user.email "github-actions[bot]@users.noreply.github.com"
           git config --local user.name "github-actions[bot]"
-          git add data/nse_classification.csv data/backfill_weekly_stocks.csv data/weekly_score_sector.csv data/weekly_score_industry.csv data/weekly_score_stocks.csv
-          git diff --quiet && git diff --staged --quiet || git commit -m "Update classification and 52-week historical weekly score backfill"
+          git add data/backfill_weekly_stocks.csv data/weekly_score_sector.csv data/weekly_score_industry.csv data/weekly_score_stocks.csv
+          git diff --quiet && git diff --staged --quiet || git commit -m "52-week historical weekly score backfill"
           git push
