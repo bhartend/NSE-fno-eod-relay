@@ -29,6 +29,9 @@ jobs:
       - name: Fetch NSE F&O, MWPL, FII Macro, Cash Delivery & Events
         run: python scripts/fetch_daily_data.py
 
+      - name: Update NSE Classification & Aliases
+        run: python scripts/update_classification.py
+
       - name: Run Block 3 Validation
         run: python scripts/run_block3_validation.py
 
