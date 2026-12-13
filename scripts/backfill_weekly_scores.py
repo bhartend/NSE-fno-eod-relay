@@ -260,7 +260,7 @@ def build_matrix_rows(meta_headers, matrix_dict, chronological_dates, max_weeks,
         elif include_parent:
             meta = [key, entry["parent"]]
         elif include_industry:
-            meta = [key, entry.get("industry", "Unclassified")]
+            meta = [key, entry["parent"], entry.get("industry", "Unclassified")]
         else:
             meta = [key]
 
