@@ -24,6 +24,12 @@ HISTORY_RETENTION_DAYS = 55
 SNAPSHOT_RETENTION_DAYS = 20
 DELIV_RETENTION_DAYS = 85
 
+# Map legacy / renamed NSE symbols to their current active symbol
+SYMBOL_ALIASES: dict[str, str] = {
+    "ICICIPRULI": "ICICILIFE",
+    "LTIM": "LTM",
+}
+
 HEADERS = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36",
     "Accept": "*/*",
@@ -35,6 +41,11 @@ os.makedirs("data/deliv_history", exist_ok=True)
 
 session = requests.Session()
 session.headers.update(HEADERS)
+
+
+def canonical_symbol(sym: str) -> str:
+    s = str(sym or "").strip().upper()
+    return SYMBOL_ALIASES.get(s, s)
 
 
 def fetch_url(url, timeout=30):
@@ -158,21 +169,22 @@ def _load_prior_histories(data_dir="data"):
                 with open(fpath, "r", encoding="utf-8", errors="replace", newline="") as f:
                     for r in csv.DictReader(f):
                         dt = str(r.get("Date", "") or "").strip()
-                        sym = str(r.get("Symbol", "") or "").strip().upper()
+                        raw_sym = str(r.get("Symbol", "") or "").strip().upper()
                         try:
                             pct = float(r.get("MWPL_Pct", 0.0) or 0.0)
                         except ValueError:
                             pct = 0.0
-                        if dt and sym:
-                            mwpl_by_date_sym[(dt, sym)] = pct
+                        if dt and raw_sym:
+                            for s_key in {raw_sym, canonical_symbol(raw_sym)}:
+                                mwpl_by_date_sym[(dt, s_key)] = pct
 
     full_3y_path = os.path.join(data_dir, "fno_history_3y.csv")
     if os.path.exists(full_3y_path) and os.path.getsize(full_3y_path) > 0:
         with open(full_3y_path, "r", encoding="utf-8", errors="replace", newline="") as f:
             for row in csv.DictReader(f):
                 dt = str(row.get("Date", "") or "").strip()
-                sym = str(row.get("Symbol", "") or "").strip().upper()
-                if not dt or not sym:
+                raw_sym = str(row.get("Symbol", "") or "").strip().upper()
+                if not dt or not raw_sym:
                     continue
                 try:
                     sp = float(row.get("Spot", "") or 0.0)
@@ -200,30 +212,32 @@ def _load_prior_histories(data_dir="data"):
                     cw_k = 0.0
 
                 if sp > 0:
-                    spot_by_sym.setdefault(sym, []).append((dt, sp))
-                if sp > 0:
-                    fut_by_sym.setdefault(sym, []).append({
-                        "date": dt,
-                        "fut_shares": f_sh,
-                        "spot": sp,
-                        "dte": dte_v,
-                        "roll_pct": 0.0,
-                        "near_close": sp,
-                        "otm_notional": otm_sh * sp,
-                        "put_wall_k": pw_k,
-                        "call_wall_k": cw_k,
-                        "put_wall_share": None,
-                        "call_wall_share": None,
-                        "g5_put_wall": None,
-                        "g5_call_wall": None,
-                        "skew_diff": None,
-                        "atm_iv": None,
-                    })
+                    for s_key in {raw_sym, canonical_symbol(raw_sym)}:
+                        spot_by_sym.setdefault(s_key, []).append((dt, sp))
+                        fut_by_sym.setdefault(s_key, []).append({
+                            "date": dt,
+                            "fut_shares": f_sh,
+                            "spot": sp,
+                            "dte": dte_v,
+                            "roll_pct": 0.0,
+                            "near_close": sp,
+                            "otm_notional": otm_sh * sp,
+                            "put_wall_k": pw_k,
+                            "call_wall_k": cw_k,
+                            "put_wall_share": None,
+                            "call_wall_share": None,
+                            "g5_put_wall": None,
+                            "g5_call_wall": None,
+                            "skew_diff": None,
+                            "atm_iv": None,
+                        })
 
     for sym in spot_by_sym:
-        spot_by_sym[sym].sort(key=lambda x: x[0])
+        dedup_s = {d: v for d, v in spot_by_sym[sym]}
+        spot_by_sym[sym] = sorted(dedup_s.items(), key=lambda x: x[0])
     for sym in fut_by_sym:
-        fut_by_sym[sym].sort(key=lambda x: x["date"])
+        dedup_f = {item["date"]: item for item in fut_by_sym[sym]}
+        fut_by_sym[sym] = sorted(dedup_f.values(), key=lambda x: x["date"])
 
     return spot_by_sym, fut_by_sym, mwpl_by_date_sym
 
@@ -246,7 +260,6 @@ def _load_delivery_series_by_sym(data_dir="data", event_dates_by_sym=None):
         fpath = os.path.join(deliv_dir, fname)
         try:
             dt_obj = datetime.strptime(ymd, "%Y%m%d").date()
-            # Monthly F&O expiry falls on last Thursday of month
             next_week = dt_obj + timedelta(days=7)
             is_month_end_thu = (dt_obj.weekday() == 3 and next_week.month != dt_obj.month)
         except ValueError:
@@ -254,8 +267,8 @@ def _load_delivery_series_by_sym(data_dir="data", event_dates_by_sym=None):
 
         with open(fpath, "r", encoding="utf-8", errors="replace", newline="") as f:
             for r in csv.DictReader(f):
-                sym = str(r.get("Symbol", "") or "").strip().upper()
-                if not sym:
+                raw_sym = str(r.get("Symbol", "") or "").strip().upper()
+                if not raw_sym:
                     continue
                 try:
                     dp = float(r.get("Deliv_Per", 0.0) or 0.0)
@@ -266,12 +279,11 @@ def _load_delivery_series_by_sym(data_dir="data", event_dates_by_sym=None):
                 except ValueError:
                     continue
 
-                # Approximate turnover in INR if TURNOVER_LACS is absent
                 turnover_val = turn_l * 1e5 if turn_l > 0 else (trd_q * close_p)
-                sym_ev_dates = ev_map.get(sym, set())
+                sym_ev_dates = ev_map.get(raw_sym, set()) | ev_map.get(canonical_symbol(raw_sym), set())
                 is_evt = ymd in sym_ev_dates
 
-                by_sym.setdefault(sym, []).append({
+                rec = {
                     "date": ymd,
                     "close": close_p,
                     "deliv_per": dp,
@@ -281,10 +293,13 @@ def _load_delivery_series_by_sym(data_dir="data", event_dates_by_sym=None):
                     "is_expiry": is_month_end_thu,
                     "is_rebalance": False,
                     "is_event": is_evt,
-                })
+                }
+                for s_key in {raw_sym, canonical_symbol(raw_sym)}:
+                    by_sym.setdefault(s_key, []).append(dict(rec))
 
     for sym in by_sym:
-        by_sym[sym].sort(key=lambda x: x["date"])
+        dedup_d = {item["date"]: item for item in by_sym[sym]}
+        by_sym[sym] = sorted(dedup_d.values(), key=lambda x: x["date"])
     return by_sym
 
 
@@ -383,6 +398,19 @@ def _parse_bhav_grouped(csv_text, dt):
             })
 
     return grouped
+
+
+def _lookup_series(series_map, sym):
+    if sym in series_map and series_map[sym]:
+        return series_map[sym]
+    alt = canonical_symbol(sym)
+    if alt in series_map and series_map[alt]:
+        return series_map[alt]
+    reverse_alts = [k for k, v in SYMBOL_ALIASES.items() if v == alt]
+    for r_sym in reverse_alts:
+        if r_sym in series_map and series_map[r_sym]:
+            return series_map[r_sym]
+    return []
 
 
 def extract_modified_pcr_rows_from_bhavcopy(
@@ -490,11 +518,13 @@ def extract_modified_pcr_rows_from_bhavcopy(
         spot_close = prep["spot_close"]
         dte = prep["dte"]
         default_lot = prep["default_lot"]
-        vol_info = shared_vols.get(sym, {"sigma_d": 0.015, "sigma_h": 0.068, "zr_20": 0.0})
+        vol_info = shared_vols.get(sym) or shared_vols.get(canonical_symbol(sym)) or {
+            "sigma_d": 0.015, "sigma_h": 0.068, "zr_20": 0.0
+        }
         sigma_d = vol_info["sigma_d"]
         sigma_h = vol_info["sigma_h"]
 
-        prior_spot_pairs = [(d_p, sp) for d_p, sp in spot_hist_map.get(sym, []) if d_p < ymd]
+        prior_spot_pairs = [(d_p, sp) for d_p, sp in _lookup_series(spot_hist_map, sym) if d_p < ymd]
         prior_spots = [sp for _, sp in prior_spot_pairs][-20:]
         spot_5d_ago = prior_spot_pairs[-5][1] if len(prior_spot_pairs) >= 5 else (prior_spot_pairs[0][1] if prior_spot_pairs else spot_close)
 
@@ -521,8 +551,12 @@ def extract_modified_pcr_rows_from_bhavcopy(
             if next_f else 0.0
         )
 
-        mwpl_val = float(mwpl_map.get((ymd, sym), 0.0) or 0.0)
-        prior_fut_recs = [r for r in fut_hist_map.get(sym, []) if str(r.get("date", "")) < ymd][-55:]
+        mwpl_val = float(
+            mwpl_map.get((ymd, sym))
+            or mwpl_map.get((ymd, canonical_symbol(sym)))
+            or 0.0
+        )
+        prior_fut_recs = [r for r in _lookup_series(fut_hist_map, sym) if str(r.get("date", "")) < ymd][-55:]
         prior_otm_not = [
             float(r.get("otm_notional", 0.0) or 0.0)
             for r in prior_fut_recs
@@ -545,7 +579,7 @@ def extract_modified_pcr_rows_from_bhavcopy(
         )
 
         prev_rec = prior_fut_recs[-1] if prior_fut_recs else {}
-        prev5_sym = prev5_map.get(sym, {})
+        prev5_sym = prev5_map.get(sym) or prev5_map.get(canonical_symbol(sym)) or {}
         prev5_near = [
             {
                 "strike": r["strike"],
@@ -573,9 +607,9 @@ def extract_modified_pcr_rows_from_bhavcopy(
             prior_55d_otm_notionals=prior_otm_not,
         )
 
-        deliv_hist_sym = [r for r in deliv_map.get(sym, []) if str(r.get("date", "")) <= ymd][-65:]
+        deliv_hist_sym = [r for r in _lookup_series(deliv_map, sym) if str(r.get("date", "")) <= ymd][-65:]
+        ev_sym_dates = ev_tdays_map.get(sym) or ev_tdays_map.get(canonical_symbol(sym))
         if not deliv_hist_sym or deliv_hist_sym[-1]["date"] != ymd:
-            # Mark expiry flag on today if dte <= 1
             deliv_hist_sym.append({
                 "date": ymd,
                 "close": spot_close,
@@ -585,7 +619,7 @@ def extract_modified_pcr_rows_from_bhavcopy(
                 "turnover": 0.0,
                 "is_expiry": (dte <= 1),
                 "is_rebalance": False,
-                "is_event": (ymd in (ev_tdays_map.get(sym, {}) if isinstance(ev_tdays_map.get(sym), dict) else set())),
+                "is_event": (ymd in ev_sym_dates if isinstance(ev_sym_dates, (set, dict)) else False),
             })
         elif dte <= 1:
             deliv_hist_sym[-1]["is_expiry"] = True
@@ -667,7 +701,7 @@ def extract_modified_pcr_rows_from_bhavcopy(
     final_rows = []
     for r in out_rows:
         sym = r["Symbol"]
-        c_res = comp_map.get(sym, {})
+        c_res = comp_map.get(sym) or comp_map.get(canonical_symbol(sym)) or {}
         r["Composite_Score"] = c_res.get("Composite_Score", 50.0)
         r["Flags"] = c_res.get("Flags", "")
         b3_aux = r.pop("_b3_aux", {})
@@ -675,6 +709,40 @@ def extract_modified_pcr_rows_from_bhavcopy(
         final_rows.append(r)
 
     return {"rows": final_rows, "snapshots": out_snaps}
+
+
+def _write_fno_lifecycle_audit(active_syms: set[str], latest_ymd: str):
+    """
+    Logs ACTIVE, NEW_FNO, and EXITED_FNO symbols without deleting historical rows.
+    """
+    prev_syms: set[str] = set()
+    hist_3y_path = "data/fno_history_3y.csv"
+    if os.path.exists(hist_3y_path) and os.path.getsize(hist_3y_path) > 0:
+        with open(hist_3y_path, "r", encoding="utf-8", errors="replace", newline="") as f:
+            for r in csv.DictReader(f):
+                dt_s = str(r.get("Date", "") or "").strip()
+                s_s = str(r.get("Symbol", "") or "").strip().upper()
+                if dt_s and dt_s < latest_ymd and s_s:
+                    prev_syms.add(s_s)
+
+    new_syms = sorted(active_syms - prev_syms) if prev_syms else []
+    exited_syms = sorted(prev_syms - active_syms) if prev_syms else []
+
+    audit_path = "data/fno_lifecycle_status.csv"
+    rows = [["Date", "Symbol", "Canonical_Symbol", "Status"]]
+    for s in sorted(active_syms):
+        st = "NEW_FNO" if s in new_syms else "ACTIVE"
+        rows.append([latest_ymd, s, canonical_symbol(s), st])
+    for s in exited_syms:
+        rows.append([latest_ymd, s, canonical_symbol(s), "EXITED_FNO"])
+
+    with open(audit_path, "w", newline="", encoding="utf-8") as f:
+        csv.writer(f).writerows(rows)
+
+    print(
+        f"Lifecycle audit ({latest_ymd}): {len(active_syms)} active "
+        f"({len(new_syms)} new), {len(exited_syms)} exited_fno"
+    )
 
 
 def update_modified_pcr_history(valid_dates, deliv_series_by_sym=None, trading_days_to_event_by_sym=None):
@@ -762,6 +830,15 @@ def update_modified_pcr_history(valid_dates, deliv_series_by_sym=None, trading_d
     if not collected_rows:
         print("Warning: No option chain rows found to update Modified PCR history.")
         return
+
+    latest_ymd = sorted_dates[-1].strftime("%Y%m%d")
+    active_latest = {
+        str(r.get("Symbol", "")).strip().upper()
+        for r in collected_rows
+        if str(r.get("Date", "")).strip() == latest_ymd and r.get("Symbol")
+    }
+    if active_latest:
+        _write_fno_lifecycle_audit(active_latest, latest_ymd)
 
     if collected_snaps:
         try:
@@ -861,11 +938,6 @@ def download_mwpl(valid_dates):
 
 
 def download_fii_macro(valid_dates):
-    """
-    Maintains 55-day FII macro history for dashboard regime banner (55D z-score
-    of FII index futures long % and 5D sum of stock futures net flow).
-    Does not enter stock cross-sectional percentile ranks.
-    """
     hist_path = "data/latest_fii_macro_history.csv"
     hist_by_date = {}
     if os.path.exists(hist_path) and os.path.getsize(hist_path) > 50:
@@ -952,7 +1024,6 @@ def download_fii_macro(valid_dates):
 
 
 def download_cash_delivery(valid_dates):
-    """Retains up to 85 trading days of cash delivery with TTL_TRD_QTY, DELIV_QTY, and TURNOVER_LACS."""
     target_dates = valid_dates[:DELIV_RETENTION_DAYS]
     by_symbol = {}
 
@@ -1063,7 +1134,6 @@ def download_upcoming_events(valid_dates=None):
                 if trading_set:
                     td_away = sum(1 for d_t in trading_set if today < d_t <= mdt)
                 else:
-                    # Count Mon-Fri sessions between today and mdt
                     cur_d = today + timedelta(days=1)
                     td_away = 0
                     while cur_d <= mdt:
@@ -1097,4 +1167,9 @@ if __name__ == "__main__":
     update_modified_pcr_history(dates, deliv_series_by_sym=deliv_series, trading_days_to_event_by_sym=tdays_ev)
     download_mwpl(dates)
     download_fii_macro(dates)
+    try:
+        import update_classification
+        update_classification.main()
+    except Exception as e:
+        print(f"Classification refresh note: {e}")
     print("All daily NSE EOD feeds (Blocks 1-4 + Macro Banner) updated successfully.")
