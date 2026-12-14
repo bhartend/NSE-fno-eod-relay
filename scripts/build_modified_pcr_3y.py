@@ -698,6 +698,7 @@ def compute_cash_delivery_block4(
 ):
     """
     Revised Block 4: Cash Delivery & Spot Direction Confirmation (0-100 scale centered at 50).
+    Uses a 15-session minimum baseline and scales confidence with min(1.0, n_valid / 20.0).
     """
     rows = sorted(
         [r for r in (deliv_history_rows or []) if str(r.get("date", ""))],
@@ -748,7 +749,7 @@ def compute_cash_delivery_block4(
     mean5_turnover = _mean(last5_turnovers)
     turnover_ratio = (mean5_turnover / med_turnover) if (med_turnover > 0 and mean5_turnover > 0) else 1.0
 
-    if n_valid < 40:
+    if n_valid < 15:
         return {
             "Deliv_5D_VW": round(deliv_5d_vw, 2),
             "Deliv_Z": 0.0,
@@ -788,7 +789,7 @@ def compute_cash_delivery_block4(
     comp_a = _clamp(comp_a, -40.0, 40.0)
     raw_block4 = _clamp(50.0 + comp_a, 10.0, 90.0)
 
-    lam4 = min(1.0, n_valid / 40.0) * min(1.0, turnover_ratio / 0.20)
+    lam4 = min(1.0, n_valid / 20.0) * min(1.0, turnover_ratio / 0.20)
     final_block4 = 50.0 + lam4 * (raw_block4 - 50.0)
 
     return {
