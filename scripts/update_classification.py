@@ -330,7 +330,7 @@ def main() -> None:
         )
         canon = canonical_symbol(sym)
         lc = lifecycle_map.get(sym) or lifecycle_map.get(canon) or {}
-        status = lc.get("fno_status") or ("ACTIVE" if (sym in bhav_syms or canon in bhav_syms) else (row.get("FnO Status") or row.get("FnO_Status") or "TRACKED"))
+        status = lc.get("fno_status") or ("ACTIVE" if (sym in bhav_syms or canon in bhav_syms) else "TRACKED")
 
         new_vals = {
             "Macro": macro,
@@ -350,10 +350,12 @@ def main() -> None:
         if changed:
             updated += 1
 
-    with CLASSIFICATION_PATH.open("w", encoding="utf-8", newline="") as f:
+    tmp_path = CLASSIFICATION_PATH.with_suffix(".csv.tmp")
+    with tmp_path.open("w", encoding="utf-8", newline="") as f:
         writer = csv.DictWriter(f, fieldnames=fieldnames)
         writer.writeheader()
         writer.writerows(rows)
+    tmp_path.replace(CLASSIFICATION_PATH)
 
     print(f"Updated {updated} rows in {CLASSIFICATION_PATH}")
 
