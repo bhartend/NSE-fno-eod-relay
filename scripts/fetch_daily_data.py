@@ -8,7 +8,10 @@ import zipfile
 from datetime import datetime, timedelta, timezone
 import requests
 
-sys.path.append(os.path.dirname(os.path.abspath(__file__)))
+SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+if SCRIPT_DIR not in sys.path:
+    sys.path.append(SCRIPT_DIR)
+
 from build_modified_pcr_3y import (
     compute_capital_commitment_block2,
     compute_cash_delivery_block4,
@@ -725,8 +728,17 @@ def _write_fno_lifecycle_audit(active_syms: set[str], latest_ymd: str):
                 if dt_s and dt_s < latest_ymd and s_s:
                     prev_syms.add(s_s)
 
-    new_syms = sorted(active_syms - prev_syms) if prev_syms else []
-    exited_syms = sorted(prev_syms - active_syms) if prev_syms else []
+    active_canons = {canonical_symbol(s) for s in active_syms}
+    prev_canons = {canonical_symbol(s) for s in prev_syms}
+
+    new_syms = sorted(
+        s for s in active_syms
+        if prev_syms and (s not in prev_syms) and (canonical_symbol(s) not in prev_canons)
+    )
+    exited_syms = sorted(
+        s for s in prev_syms
+        if prev_syms and (s not in active_syms) and (canonical_symbol(s) not in active_canons)
+    )
 
     audit_path = "data/fno_lifecycle_status.csv"
     rows = [["Date", "Symbol", "Canonical_Symbol", "Status"]]
@@ -1054,7 +1066,7 @@ def download_cash_delivery(valid_dates):
             cleaned = {k.strip(): (v.strip() if v else "") for k, v in r.items() if k}
             if cleaned.get("SERIES") != "EQ":
                 continue
-            sym = cleaned.get("SYMBOL", "")
+            sym = cleaned.get("SYMBOL", "").strip().upper()
             if not sym:
                 continue
             try:
@@ -1067,7 +1079,8 @@ def download_cash_delivery(valid_dates):
                 continue
 
             day_rows.append([sym, round(close, 2), int(round(trd_q)), int(round(deliv_q)), round(dp, 2), round(turn_l, 2)])
-            by_symbol.setdefault(sym, []).append((ymd, close, dp))
+            canon_sym = canonical_symbol(sym)
+            by_symbol.setdefault(canon_sym, {})[ymd] = (close, dp)
 
         if not os.path.exists(cache_path) and len(day_rows) > 10:
             with open(cache_path, "w", newline="", encoding="utf-8") as f:
@@ -1084,11 +1097,11 @@ def download_cash_delivery(valid_dates):
 
     out = [["Symbol", "Cash_Close", "Deliv_Pct_1D", "Deliv_Pct_5D_Avg", "Deliv_Pct_20D_Avg", "Deliv_5D_vs_20D"]]
     for sym in sorted(by_symbol.keys()):
-        pts = sorted(by_symbol[sym], key=lambda x: x[0], reverse=True)
-        latest_close = pts[0][1]
-        d1 = pts[0][2]
-        d5_vals = [x[2] for x in pts[:5]]
-        d20_vals = [x[2] for x in pts[:20]]
+        pts = sorted(by_symbol[sym].items(), key=lambda x: x[0], reverse=True)
+        latest_close = pts[0][1][0]
+        d1 = pts[0][1][1]
+        d5_vals = [x[1][1] for x in pts[:5]]
+        d20_vals = [x[1][1] for x in pts[:20]]
         d5 = sum(d5_vals) / len(d5_vals) if d5_vals else 0.0
         d20 = sum(d20_vals) / len(d20_vals) if d20_vals else 0.0
         diff = d5 - d20
