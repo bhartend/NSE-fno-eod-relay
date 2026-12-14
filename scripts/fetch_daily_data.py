@@ -82,13 +82,13 @@ def download_fo_bhavcopy(dt):
     return extract_first_csv(raw)
 
 
-def find_latest_and_history_fo(target_trading_days=85):
+def find_latest_and_history_fo(target_trading_days=DELIV_RETENTION_DAYS):
     now_ist = datetime.now(IST).date()
     valid_dates = []
     latest_csv = None
     latest_ymd = None
 
-    for offset in range(0, 145):
+    for offset in range(0, 160):
         dt = now_ist - timedelta(days=offset)
         if dt.weekday() >= 5:
             continue
@@ -125,7 +125,7 @@ def find_latest_and_history_fo(target_trading_days=85):
         f.write(latest_ymd)
 
     valid_ymds = sorted([d.strftime("%Y%m%d") for d in valid_dates])
-    keep_set = set(valid_ymds[-25:])
+    keep_set = set(valid_ymds[-target_trading_days:])
     for fname in os.listdir("data/history"):
         if fname.startswith("fo_") and fname.endswith(".csv"):
             fymd = fname[3:11]
@@ -136,7 +136,7 @@ def find_latest_and_history_fo(target_trading_days=85):
                     pass
 
     with open("data/history/available_dates.txt", "w", encoding="utf-8") as f:
-        f.write("\n".join(valid_ymds[-25:]) + "\n")
+        f.write("\n".join(valid_ymds[-target_trading_days:]) + "\n")
 
     return valid_dates
 
@@ -553,6 +553,7 @@ def extract_modified_pcr_rows_from_bhavcopy(
             next_f["oi"] * (next_f["lot_size"] if next_f["lot_size"] > 0 else default_lot)
             if next_f else 0.0
         )
+        roll_pct_today = (next_fut_shares / fut_shares_total) if fut_shares_total > 0 else 0.0
 
         mwpl_val = float(
             mwpl_map.get((ymd, sym))
@@ -680,6 +681,8 @@ def extract_modified_pcr_rows_from_bhavcopy(
             "Composite_Score": 50.0,
             "Flags": "",
             "_b3_aux": block3,
+            "_roll_pct": round(roll_pct_today, 4),
+            "_near_close": round(float(near_f["close"]) if near_f and near_f["close"] > 0 else spot_close, 2),
         })
         out_rows.append(row_clean)
 
@@ -707,8 +710,6 @@ def extract_modified_pcr_rows_from_bhavcopy(
         c_res = comp_map.get(sym) or comp_map.get(canonical_symbol(sym)) or {}
         r["Composite_Score"] = c_res.get("Composite_Score", 50.0)
         r["Flags"] = c_res.get("Flags", "")
-        b3_aux = r.pop("_b3_aux", {})
-        r["_b3_aux"] = b3_aux
         final_rows.append(r)
 
     return {"rows": final_rows, "snapshots": out_snaps}
@@ -797,6 +798,8 @@ def update_modified_pcr_history(valid_dates, deliv_series_by_sym=None, trading_d
             clean_day_rows = []
             for r in day_rows:
                 b3_aux = r.pop("_b3_aux", {})
+                roll_pct_val = float(r.pop("_roll_pct", 0.0) or 0.0)
+                near_close_val = r.pop("_near_close", None)
                 clean_day_rows.append(r)
 
                 sym = r.get("Symbol")
@@ -820,8 +823,8 @@ def update_modified_pcr_history(valid_dates, deliv_series_by_sym=None, trading_d
                                     "fut_shares": float(f_sh or 0.0),
                                     "spot": val,
                                     "dte": int(dte_v or 15),
-                                    "roll_pct": 0.0,
-                                    "near_close": val,
+                                    "roll_pct": roll_pct_val,
+                                    "near_close": float(near_close_val) if near_close_val else val,
                                     "otm_notional": float(otm_sh or 0.0) * val,
                                     "put_wall_k": float(r.get("Put_Wall_K") or 0.0),
                                     "call_wall_k": float(r.get("Call_Wall_K") or 0.0),
