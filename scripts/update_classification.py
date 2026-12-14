@@ -6,6 +6,7 @@ import time
 import requests
 
 CLASSIFICATION_PATH = Path("data/nse_classification.csv")
+LIFECYCLE_PATH = Path("data/fno_lifecycle_status.csv")
 BHAVCOPY_CANDIDATES = [
     Path("data/latest_fo_bhavcopy.csv"),
     Path("data/fno_bhavcopy_latest.csv"),
@@ -15,6 +16,11 @@ HEADERS = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36",
     "Accept": "application/json, text/csv, */*",
     "Referer": "https://www.nseindia.com/",
+}
+
+SYMBOL_ALIASES: dict[str, str] = {
+    "ICICIPRULI": "ICICILIFE",
+    "LTIM": "LTM",
 }
 
 # Granular NSE-style Sector & Industry mapping keyed by symbol
@@ -74,11 +80,20 @@ BROAD_BUCKET_MAP: dict[str, tuple[str, str, str, str]] = {
     "Telecommunication": ("Telecommunication", "Telecommunication", "Telecom - Services", "Telecom Services"),
 }
 
+BROAD_BUCKET_LOOKUP: dict[str, tuple[str, str, str, str]] = {
+    k.lower(): v for k, v in BROAD_BUCKET_MAP.items()
+}
+
 NSE_INDEX_CSVS = [
     "https://nsearchives.nseindia.com/content/indices/ind_nifty500list.csv",
     "https://nsearchives.nseindia.com/content/indices/ind_nifty200list.csv",
 ]
 EQUITY_L_URL = "https://nsearchives.nseindia.com/content/equities/EQUITY_L.csv"
+
+
+def canonical_symbol(sym: str) -> str:
+    s = (sym or "").strip().upper()
+    return SYMBOL_ALIASES.get(s, s)
 
 
 def normalize_name(name: str) -> str:
@@ -131,6 +146,25 @@ def fetch_equity_master(session: requests.Session) -> dict[str, dict[str, str]]:
     return by_sym
 
 
+def load_lifecycle_map() -> dict[str, dict[str, str]]:
+    out: dict[str, dict[str, str]] = {}
+    if not LIFECYCLE_PATH.exists():
+        return out
+    try:
+        with LIFECYCLE_PATH.open("r", encoding="utf-8", newline="") as f:
+            for row in csv.DictReader(f):
+                norm = {(k or "").strip().lower(): (v or "").strip() for k, v in row.items() if k}
+                sym = (norm.get("symbol") or "").upper()
+                if not sym:
+                    continue
+                canon = (norm.get("canonical_symbol") or norm.get("canonical symbol") or canonical_symbol(sym)).upper()
+                status = (norm.get("fno_status") or norm.get("fno status") or norm.get("status") or "ACTIVE").upper()
+                out[sym] = {"canonical_symbol": canon, "fno_status": status}
+    except Exception:
+        pass
+    return out
+
+
 def fetch_nse_quote_industry(session: requests.Session, sym: str) -> tuple[str, str, str] | None:
     try:
         r = session.get(f"https://www.nseindia.com/api/quote-equity?symbol={sym}", timeout=12)
@@ -171,12 +205,17 @@ def resolve_classification(
     eq_by_sym: dict[str, dict[str, str]],
     isin_to_class: dict[str, tuple[str, str, str, str]],
     name_to_class: dict[str, tuple[str, str, str, str]],
+    sym_to_class: dict[str, tuple[str, str, str, str]],
     session: requests.Session,
 ) -> tuple[str, str, str, str]:
-    if sym in SYMBOL_OVERRIDES:
-        return SYMBOL_OVERRIDES[sym]
+    canon = canonical_symbol(sym)
+    for key in (sym, canon):
+        if key in SYMBOL_OVERRIDES:
+            return SYMBOL_OVERRIDES[key]
+        if key in sym_to_class:
+            return sym_to_class[key]
 
-    eq_info = eq_by_sym.get(sym, {})
+    eq_info = eq_by_sym.get(sym) or eq_by_sym.get(canon) or {}
     isin = (current_row.get("ISIN") or eq_info.get("isin") or "").strip().upper()
     comp_name = (current_row.get("Company Name") or eq_info.get("name") or "").strip()
 
@@ -189,16 +228,17 @@ def resolve_classification(
 
     seed = (
         index_ind.get(sym)
+        or index_ind.get(canon)
         or (current_row.get("Industry") or "").strip()
         or (current_row.get("Sector") or "").strip()
         or (current_row.get("Macro") or "").strip()
     )
 
-    if seed in BROAD_BUCKET_MAP:
-        return BROAD_BUCKET_MAP[seed]
+    if seed and seed.strip().lower() in BROAD_BUCKET_LOOKUP:
+        return BROAD_BUCKET_LOOKUP[seed.strip().lower()]
 
-    if not seed:
-        api_res = fetch_nse_quote_industry(session, sym)
+    if not seed or seed.strip().lower() == "unclassified":
+        api_res = fetch_nse_quote_industry(session, canon or sym)
         time.sleep(0.25)
         if api_res:
             _, api_sec, api_ind = api_res
@@ -206,7 +246,7 @@ def resolve_classification(
 
     macro = (current_row.get("Macro") or "").strip()
     sector = (current_row.get("Sector") or "").strip()
-    industry = seed or "Diversified"
+    industry = seed if (seed and seed.strip().lower() != "unclassified") else "Diversified"
     basic_industry = (current_row.get("Basic Industry") or "").strip() or industry
 
     if not macro or macro == industry:
@@ -226,12 +266,14 @@ def main() -> None:
         fieldnames = list(reader.fieldnames or ["Symbol", "Macro", "Sector", "Industry", "Basic Industry"])
         rows = list(reader)
 
+    lifecycle_map = load_lifecycle_map()
     session = create_nse_session()
     index_ind = fetch_index_industries(session)
     eq_by_sym = fetch_equity_master(session)
 
     isin_to_class: dict[str, tuple[str, str, str, str]] = {}
     name_to_class: dict[str, tuple[str, str, str, str]] = {}
+    sym_to_class: dict[str, tuple[str, str, str, str]] = dict(SYMBOL_OVERRIDES)
 
     for r in rows:
         s = (r.get("Symbol") or "").strip().upper()
@@ -241,6 +283,8 @@ def main() -> None:
         cname = (r.get("Company Name") or eq_by_sym.get(s, {}).get("name") or "").strip()
         if s in SYMBOL_OVERRIDES:
             val = SYMBOL_OVERRIDES[s]
+            sym_to_class[s] = val
+            sym_to_class[canonical_symbol(s)] = val
             if isin:
                 isin_to_class[isin] = val
             if cname:
@@ -248,17 +292,19 @@ def main() -> None:
         else:
             sec = (r.get("Sector") or "").strip()
             ind = (r.get("Industry") or "").strip()
-            if sec and ind and sec != "Unclassified" and ind != "Unclassified":
+            if sec and ind and sec.lower() != "unclassified" and ind.lower() != "unclassified":
                 mac = (r.get("Macro") or sec).strip()
                 bind = (r.get("Basic Industry") or ind).strip()
                 val = (mac, sec, ind, bind)
+                sym_to_class.setdefault(s, val)
                 if isin:
                     isin_to_class.setdefault(isin, val)
                 if cname:
                     name_to_class.setdefault(normalize_name(cname), val)
 
     existing_syms = {(r.get("Symbol") or "").strip().upper() for r in rows}
-    for bhav_sym in get_bhavcopy_symbols():
+    bhav_syms = set(get_bhavcopy_symbols())
+    for bhav_sym in sorted(bhav_syms):
         if bhav_sym not in existing_syms:
             eq_info = eq_by_sym.get(bhav_sym, {})
             new_row = {col: "" for col in fieldnames}
@@ -277,16 +323,23 @@ def main() -> None:
             continue
 
         if "Company Name" in row and not (row.get("Company Name") or "").strip():
-            row["Company Name"] = eq_by_sym.get(sym, {}).get("name", sym)
+            row["Company Name"] = (eq_by_sym.get(sym) or eq_by_sym.get(canonical_symbol(sym)) or {}).get("name", sym)
 
         macro, sector, industry, basic_industry = resolve_classification(
-            sym, row, index_ind, eq_by_sym, isin_to_class, name_to_class, session
+            sym, row, index_ind, eq_by_sym, isin_to_class, name_to_class, sym_to_class, session
         )
+        canon = canonical_symbol(sym)
+        lc = lifecycle_map.get(sym) or lifecycle_map.get(canon) or {}
+        status = lc.get("fno_status") or ("ACTIVE" if (sym in bhav_syms or canon in bhav_syms) else (row.get("FnO Status") or row.get("FnO_Status") or "TRACKED"))
+
         new_vals = {
             "Macro": macro,
             "Sector": sector,
             "Industry": industry,
             "Basic Industry": basic_industry,
+            "Canonical Symbol": canon,
+            "FnO Status": status,
+            "FnO_Status": status,
         }
 
         changed = False
