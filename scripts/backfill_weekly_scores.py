@@ -25,6 +25,25 @@ session = requests.Session()
 session.headers.update(HEADERS)
 
 
+def canonical_symbol(sym: str) -> str:
+    s = str(sym or "").strip().upper()
+    return SYMBOL_ALIASES.get(s, s)
+
+
+def _lookup_snap(snap_dict, sym):
+    if not snap_dict:
+        return None
+    if sym in snap_dict:
+        return snap_dict[sym]
+    canon = canonical_symbol(sym)
+    if canon in snap_dict:
+        return snap_dict[canon]
+    for old_s, new_s in SYMBOL_ALIASES.items():
+        if new_s == canon and old_s in snap_dict:
+            return snap_dict[old_s]
+    return None
+
+
 def fetch_url(url, timeout=25):
     try:
         r = session.get(url, timeout=timeout)
@@ -135,7 +154,7 @@ def load_classification_map(path="data/nse_classification.csv"):
 
 
 def get_symbol_classification(sym, class_map):
-    target = SYMBOL_ALIASES.get(sym, sym)
+    target = canonical_symbol(sym)
     for candidate in (sym, target):
         entry = class_map.get(candidate)
         if entry:
@@ -285,6 +304,8 @@ def build_matrix_rows(meta_headers, matrix_dict, chronological_dates, max_weeks,
     rows_with_sort = []
 
     for key, entry in matrix_dict.items():
+        if not key or key == "Unclassified":
+            continue
         scores_by_dt = entry["scores"]
         chrono_vals = [scores_by_dt[dt] for dt in selected_dates if dt in scores_by_dt]
         n = len(chrono_vals)
@@ -361,9 +382,9 @@ def main():
         for sym, d in sorted(cur.items()):
             if sym == "__NIFTY__":
                 continue
-            p1 = prev1.get(sym)
-            p4 = prev4.get(sym)
-            p8 = prev8.get(sym)
+            p1 = _lookup_snap(prev1, sym)
+            p4 = _lookup_snap(prev4, sym)
+            p8 = _lookup_snap(prev8, sym)
 
             oi_5d = ((d["tot_oi"] - p1["tot_oi"]) / p1["tot_oi"]) * 100.0 if (p1 and p1["tot_oi"] > 0) else 0.0
             oi_20d = ((d["tot_oi"] - p4["tot_oi"]) / p4["tot_oi"]) * 100.0 if (p4 and p4["tot_oi"] > 0) else 0.0
@@ -405,7 +426,8 @@ def main():
                 p_opt += 3
             p_opt = clamp(p_opt, 0, 25)
 
-            dp = deliv_cur.get(sym, 0.0)
+            dp = deliv_cur.get(sym) if sym in deliv_cur else deliv_cur.get(canonical_symbol(sym), 0.0)
+            dp = dp or 0.0
             p_deliv = clamp((dp - 15.0) / 3.0, 3, 15) if dp > 0 else 7.5
 
             p_risk = 6 + (4 if d["liq"] == "HIGH" else (2.5 if d["liq"] == "MED" else 1))
@@ -454,6 +476,8 @@ def main():
             grouped = {}
             for s in week_stocks:
                 gk = s[group_key] or "Unclassified"
+                if gk == "Unclassified":
+                    continue
                 grouped.setdefault(gk, {"parent": s["sector"], "items": []})["items"].append(s)
 
             for gk, gdata in grouped.items():
