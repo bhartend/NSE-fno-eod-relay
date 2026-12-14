@@ -17,6 +17,11 @@ IST = timezone(timedelta(hours=5, minutes=30))
 HISTORY_RETENTION_DAYS = 55
 SNAPSHOT_RETENTION_DAYS = 20
 
+SYMBOL_ALIASES = {
+    "ICICIPRULI": "ICICILIFE",
+    "LTIM": "LTM",
+}
+
 HEADERS = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36",
     "Accept": "*/*",
@@ -25,6 +30,11 @@ HEADERS = {
 
 session = requests.Session()
 session.headers.update(HEADERS)
+
+
+def _canonical_symbol(sym):
+    s = str(sym or "").strip().upper()
+    return SYMBOL_ALIASES.get(s, s)
 
 
 def load_existing_dates(csv_path):
@@ -62,14 +72,14 @@ def download_archive_fo_bhavcopy(dt):
     return None
 
 
-def invoke_extractor(csv_text, dt, prior_history_by_sym=None):
+def invoke_extractor(csv_text, dt, prior_spots_by_sym=None, prior_fut_hist_by_sym=None):
     """Calls extract_modified_pcr_rows_from_bhavcopy with optional history context if supported."""
     sig = inspect.signature(extract_modified_pcr_rows_from_bhavcopy)
     kwargs = {}
-    for param_name in ("prior_history_by_sym", "history_lookup", "hist_by_sym"):
-        if param_name in sig.parameters and prior_history_by_sym is not None:
-            kwargs[param_name] = prior_history_by_sym
-            break
+    if "prior_spots_by_sym" in sig.parameters and prior_spots_by_sym is not None:
+        kwargs["prior_spots_by_sym"] = prior_spots_by_sym
+    if "prior_fut_hist_by_sym" in sig.parameters and prior_fut_hist_by_sym is not None:
+        kwargs["prior_fut_hist_by_sym"] = prior_fut_hist_by_sym
     return extract_modified_pcr_rows_from_bhavcopy(csv_text, dt, **kwargs)
 
 
@@ -106,7 +116,7 @@ def write_rolling_strike_snapshots(snap_records, data_dir="data", keep_days=SNAP
                 "Vol_21D": rec.get("Vol_21D", ""),
                 "OTM_Strike_JSON": rec.get("OTM_Strike_JSON")
                 if isinstance(rec.get("OTM_Strike_JSON"), str)
-                else json.dumps(rec.get("OTM_Strike_JSON", [])),
+                else json.dumps(rec.get("OTM_Strike_JSON", []), separators=(",", ":")),
             }
 
     all_dates = sorted({k[0] for k in by_key.keys()})
@@ -115,7 +125,7 @@ def write_rolling_strike_snapshots(snap_records, data_dir="data", keep_days=SNAP
 
     with open(snap_path, "w", encoding="utf-8", newline="") as f:
         fieldnames = ["Date", "Symbol", "Spot_Close", "Vol_21D", "OTM_Strike_JSON"]
-        writer = csv.DictWriter(f, fieldnames=fieldnames)
+        writer = csv.DictWriter(f, fieldnames=fieldnames, extrasaction="ignore")
         writer.writeheader()
         writer.writerows(pruned)
 
@@ -168,6 +178,9 @@ def run_backfill(target_new_trading_days=80, max_calendar_lookback=1150):
             day_rows = extracted or []
 
         if day_rows:
+            for r in day_rows:
+                if isinstance(r, dict):
+                    r.pop("_b3_aux", None)
             collected_rows.extend(day_rows)
             fetched_days += 1
             if fetched_days % 10 == 0:
