@@ -2,6 +2,7 @@ import csv
 import json
 import math
 import os
+import re
 
 SYMBOL_ALIASES = {
     "ICICIPRULI": "ICICILIFE",
@@ -12,6 +13,18 @@ SYMBOL_ALIASES = {
 def _canonical_symbol(sym):
     s = str(sym or "").strip().upper()
     return SYMBOL_ALIASES.get(s, s)
+
+
+def _normalize_yyyymmdd(val):
+    s = str(val or "").strip()
+    if not s:
+        return ""
+    if re.fullmatch(r"\d+\.0+", s):
+        s = s.split(".", 1)[0]
+    digits = re.sub(r"\D", "", s)
+    if len(digits) >= 8:
+        return digits[:8]
+    return s
 
 
 def _clamp(val, lo, hi):
@@ -189,10 +202,11 @@ def compute_gaussian_otm_pcr(
     """Block 1: Volatility-scaled Gaussian distance-weighted OTM option metrics."""
     spot = float(spot_close or 0.0)
     vol_21d = compute_clamped_vol_21d(prior_spots, spot, shared_sigma_h=shared_sigma_h)
+    dt_clean = _normalize_yyyymmdd(trade_date)
 
     if spot <= 0.0 or not strike_rows:
         return {
-            "Date": trade_date,
+            "Date": dt_clean,
             "Symbol": symbol,
             "Spot": round(spot, 2),
             "DTE": int(dte or 0),
@@ -245,7 +259,7 @@ def compute_gaussian_otm_pcr(
     w_pcr = (w_put / w_call) if w_call > 0.0 else (5.0 if w_put > 0.0 else 1.0)
 
     return {
-        "Date": trade_date,
+        "Date": dt_clean,
         "Symbol": symbol,
         "Spot": round(spot, 2),
         "DTE": int(dte or 0),
@@ -278,7 +292,7 @@ def compute_capital_commitment_block2(
     """Block 2: Capital Commitment (0-100 scale centered at 50) + Z_Excess_Basis."""
     hist = sorted(
         [r for r in (prior_55d_records or []) if r.get("fut_shares", 0) > 0 and r.get("spot", 0) > 0],
-        key=lambda x: str(x.get("date", "")),
+        key=lambda x: _normalize_yyyymmdd(x.get("date", "")),
     )[-55:]
 
     f_t = max(0.0, float(fut_shares_today or 0.0))
@@ -554,8 +568,8 @@ def compute_option_walls_skew_block3(
     sig_h = max(1e-4, float(shared_sigma_h or 0.06))
     dte_val = int(dte or 0)
     hist = sorted(
-        [r for r in (prior_55d_records or []) if str(r.get("date", ""))],
-        key=lambda x: str(x.get("date", "")),
+        [r for r in (prior_55d_records or []) if _normalize_yyyymmdd(r.get("date", ""))],
+        key=lambda x: _normalize_yyyymmdd(x.get("date", "")),
     )[-55:]
 
     if s_t <= 0.0:
@@ -697,12 +711,12 @@ def compute_cash_delivery_block4(
     exclude_events_from_baseline=True,
 ):
     """
-    Revised Block 4: Cash Delivery & Spot Direction Confirmation (0-100 scale centered at 50).
-    Uses a 15-session minimum baseline and scales confidence with min(1.0, n_valid / 20.0).
+    Block 4: Cash Delivery & Spot Direction Confirmation (0-100 scale centered at 50).
+    Computes partial-baseline signal from 5 clean sessions onward and scales confidence up to 15.
     """
     rows = sorted(
-        [r for r in (deliv_history_rows or []) if str(r.get("date", ""))],
-        key=lambda x: str(x.get("date", "")),
+        [r for r in (deliv_history_rows or []) if _normalize_yyyymmdd(r.get("date", ""))],
+        key=lambda x: _normalize_yyyymmdd(x.get("date", "")),
     )
 
     if len(rows) < 5:
@@ -749,7 +763,7 @@ def compute_cash_delivery_block4(
     mean5_turnover = _mean(last5_turnovers)
     turnover_ratio = (mean5_turnover / med_turnover) if (med_turnover > 0 and mean5_turnover > 0) else 1.0
 
-    if n_valid < 15:
+    if n_valid < 5:
         return {
             "Deliv_5D_VW": round(deliv_5d_vw, 2),
             "Deliv_Z": 0.0,
@@ -789,7 +803,8 @@ def compute_cash_delivery_block4(
     comp_a = _clamp(comp_a, -40.0, 40.0)
     raw_block4 = _clamp(50.0 + comp_a, 10.0, 90.0)
 
-    lam4 = min(1.0, n_valid / 20.0) * min(1.0, turnover_ratio / 0.20)
+    sample_conf = min(1.0, n_valid / 15.0)
+    lam4 = sample_conf * min(1.0, turnover_ratio / 0.20)
     final_block4 = 50.0 + lam4 * (raw_block4 - 50.0)
 
     return {
@@ -799,7 +814,7 @@ def compute_cash_delivery_block4(
         "Comp_A_Deliv": round(comp_a, 2),
         "Lambda4_Damper": round(lam4, 3),
         "Block4_Score": round(final_block4, 1),
-        "No_Deliv_Flag": False,
+        "No_Deliv_Flag": n_valid < 15,
         "Arb_Risk_Flag": arb_risk,
         "Valid_Sessions": n_valid,
     }
@@ -946,7 +961,7 @@ def run_put_wall_breach_test(records_by_sym, horizons=(5, 20)):
     all_breach = {h: [] for h in horizons}
 
     for _, rows in (records_by_sym or {}).items():
-        s_rows = sorted(rows, key=lambda x: str(x.get("Date", "")))
+        s_rows = sorted(rows, key=lambda x: _normalize_yyyymmdd(x.get("Date", "")))
         for i, r in enumerate(s_rows):
             pw = float(r.get("Put_Wall_K", 0.0) or 0.0)
             dp = float(r.get("D_Put_Sigma", 0.0) or 0.0)
@@ -1045,16 +1060,22 @@ def upsert_and_export_3y_history(
     if os.path.exists(history_3y_path) and os.path.getsize(history_3y_path) > 0:
         with open(history_3y_path, "r", encoding="utf-8", errors="replace", newline="") as f:
             for row in csv.DictReader(f):
-                dt = str(row.get("Date", "") or "").strip()
+                dt = _normalize_yyyymmdd(row.get("Date", ""))
                 sym = str(row.get("Symbol", "") or "").strip().upper()
                 if dt and sym:
-                    existing_map[(dt, sym)] = {k: row.get(k, "") for k in fieldnames}
+                    cleaned = {k: row.get(k, "") for k in fieldnames}
+                    cleaned["Date"] = dt
+                    cleaned["Symbol"] = sym
+                    existing_map[(dt, sym)] = cleaned
 
     for r in (new_daily_rows or []):
-        dt = str(r.get("Date", "") or "").strip()
+        dt = _normalize_yyyymmdd(r.get("Date", ""))
         sym = str(r.get("Symbol", "") or "").strip().upper()
         if dt and sym:
-            existing_map[(dt, sym)] = {k: r.get(k, "") for k in fieldnames}
+            cleaned = {k: r.get(k, "") for k in fieldnames}
+            cleaned["Date"] = dt
+            cleaned["Symbol"] = sym
+            existing_map[(dt, sym)] = cleaned
 
     all_dates = sorted({dt for dt, _ in existing_map.keys()})
     trimmed_dates = set(all_dates[-lookback_days:]) if lookback_days else set(all_dates)
