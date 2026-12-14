@@ -3,6 +3,16 @@ import json
 import math
 import os
 
+SYMBOL_ALIASES = {
+    "ICICIPRULI": "ICICILIFE",
+    "LTIM": "LTM",
+}
+
+
+def _canonical_symbol(sym):
+    s = str(sym or "").strip().upper()
+    return SYMBOL_ALIASES.get(s, s)
+
 
 def _clamp(val, lo, hi):
     return max(lo, min(hi, val))
@@ -688,16 +698,6 @@ def compute_cash_delivery_block4(
 ):
     """
     Revised Block 4: Cash Delivery & Spot Direction Confirmation (0-100 scale centered at 50).
-      - Expects deliv_history_rows sorted chronologically up to today (latest 5 rows = 5D VW window).
-      - Baseline window: sessions t-60 to t-6 (up to 55 sessions), excluding expiry (dte <= 1),
-        event/rebalance days (when exclude_events_from_baseline=True), and winsorizing [5%, 95%].
-      - Signal: Z = clip((Deliv_5D_VW - mu) / (sigma / sqrt(5)), -3, 3)
-      - Direction: Dir = clip(zr_5, -1, 1), where zr_5 = ln(S_t / S_{t-5}) / (sigma_d * sqrt(5))
-      - Component A: 40 * Dir * clip(Z / 2, -1, 1)
-        If allow_low_deliv_down_bonus is False, zero out positive A when zr_5 < 0.
-      - Arbitrage check: if Z_Excess_Basis > 1.5 and fut_z_5d > 0, halve positive A and set ARB_RISK.
-      - Damper: lambda4 = min(1, n_valid / 40) * min(1, TurnoverRatio_5D / 0.20).
-        If n_valid < 40, output Block4 = 50.0 with NO_DELIV flag.
     """
     rows = sorted(
         [r for r in (deliv_history_rows or []) if str(r.get("date", ""))],
@@ -725,7 +725,6 @@ def compute_cash_delivery_block4(
     else:
         deliv_5d_vw = _mean([float(r.get("deliv_per", 0.0) or 0.0) for r in last5])
 
-    # Baseline candidates: sessions strictly prior to the last 5 days, up to 55 sessions (t-60 .. t-6)
     prior_pool = rows[:-5][-55:]
     clean_deliv_vals = []
     baseline_turnovers = []
@@ -779,8 +778,6 @@ def compute_cash_delivery_block4(
     dir_5d = _clamp(zr_5, -1.0, 1.0)
     comp_a = 40.0 * dir_5d * _clamp(z_deliv / 2.0, -1.0, 1.0)
 
-    # Testable interaction: low delivery on falling price can score mildly positive via Dir * Z when Z < 0 and Dir < 0.
-    # If disabled, zero out positive A when price direction is negative.
     if not allow_low_deliv_down_bonus and dir_5d < 0.0 and comp_a > 0.0:
         comp_a = 0.0
 
@@ -832,11 +829,7 @@ def compute_daily_composite_scores(
     ic_weights_hint=None,
 ):
     """
-    Combines Blocks 1-4 via daily cross-sectional percentile ranks:
-      - Base weights: 0.30 / 0.30 / 0.20 / 0.20 (Block 3 capped at 0.20 until wall test passes)
-      - Blend partial step toward rank-IC weights if provided
-      - Cap at 60 if Block 2 Penalty P >= 10
-      - If event within <= 5 trading days: Composite = 50 + 0.5 * (Composite - 50) and flag EVENT
+    Combines Blocks 1-4 via daily cross-sectional percentile ranks.
     """
     ev_map = days_to_event_by_sym or {}
 
@@ -1071,16 +1064,17 @@ def upsert_and_export_3y_history(
     ]
     kept_rows.sort(key=lambda x: (str(x.get("Date", "")), str(x.get("Symbol", ""))))
 
-    sym_days = {}
+    canon_days = {}
     for r in kept_rows:
-        sym_days.setdefault(r["Symbol"], set()).add(r["Date"])
+        canon = _canonical_symbol(r["Symbol"])
+        canon_days.setdefault(canon, set()).add(r["Date"])
 
-    eligible_syms = {
-        sym for sym, dset in sym_days.items()
+    eligible_canons = {
+        canon for canon, dset in canon_days.items()
         if len(dset) >= min_active_days
     }
-    if not eligible_syms:
-        eligible_syms = set(sym_days.keys())
+    if not eligible_canons:
+        eligible_canons = set(canon_days.keys())
 
     with open(history_3y_path, "w", encoding="utf-8", newline="") as f:
         writer = csv.DictWriter(f, fieldnames=fieldnames)
@@ -1091,7 +1085,7 @@ def upsert_and_export_3y_history(
     roll_dates = set(sorted(trimmed_dates)[-rolling_sheet_days:])
     roll_rows = [
         r for r in kept_rows
-        if r["Date"] in roll_dates and r["Symbol"] in eligible_syms
+        if r["Date"] in roll_dates and _canonical_symbol(r["Symbol"]) in eligible_canons
     ]
     with open(history_roll_path, "w", encoding="utf-8", newline="") as f:
         writer = csv.DictWriter(f, fieldnames=fieldnames)
@@ -1102,7 +1096,7 @@ def upsert_and_export_3y_history(
     latest_dt = max(trimmed_dates) if trimmed_dates else ""
     latest_rows = [
         r for r in kept_rows
-        if r["Date"] == latest_dt and r["Symbol"] in eligible_syms
+        if r["Date"] == latest_dt and _canonical_symbol(r["Symbol"]) in eligible_canons
     ]
     with open(latest_path, "w", encoding="utf-8", newline="") as f:
         writer = csv.DictWriter(f, fieldnames=fieldnames)
@@ -1114,5 +1108,5 @@ def upsert_and_export_3y_history(
         "history_3y": history_3y_path,
         "history_rolling": history_roll_path,
         "latest": latest_path,
-        "eligible_count": len(eligible_syms),
+        "eligible_count": len(eligible_canons),
     }
