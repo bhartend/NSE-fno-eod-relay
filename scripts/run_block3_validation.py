@@ -6,6 +6,36 @@ import sys
 sys.path.append(os.path.dirname(os.path.abspath(__file__)))
 from build_modified_pcr_3y import run_put_wall_breach_test
 
+SYMBOL_ALIASES = {
+    "ICICIPRULI": "ICICILIFE",
+    "LTIM": "LTM",
+}
+LIFECYCLE_PATH = "data/fno_lifecycle_status.csv"
+
+
+def _canonical_symbol(sym):
+    s = str(sym or "").strip().upper()
+    return SYMBOL_ALIASES.get(s, s)
+
+
+def _load_lifecycle_map(path=LIFECYCLE_PATH):
+    out = {}
+    if not os.path.exists(path):
+        return out
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace", newline="") as f:
+            for row in csv.DictReader(f):
+                norm = {(k or "").strip().lower(): (v or "").strip() for k, v in row.items() if k}
+                sym = str(norm.get("symbol") or "").strip().upper()
+                if not sym:
+                    continue
+                canon = str(norm.get("canonical_symbol") or norm.get("canonical symbol") or _canonical_symbol(sym)).strip().upper()
+                status = str(norm.get("fno_status") or norm.get("fno status") or norm.get("status") or "ACTIVE").strip().upper()
+                out[sym] = {"canonical_symbol": canon, "fno_status": status}
+    except Exception:
+        pass
+    return out
+
 
 def _mean(vals):
     clean = [float(v) for v in vals if v is not None and not math.isnan(float(v))]
@@ -60,15 +90,21 @@ def main(csv_path="data/fno_history_3y.csv"):
         print(f"File not found: {csv_path}")
         return
 
+    lifecycle_map = _load_lifecycle_map()
     by_sym = {}
     with open(csv_path, "r", encoding="utf-8", errors="replace", newline="") as f:
         for row in csv.DictReader(f):
-            sym = str(row.get("Symbol") or "").strip().upper()
+            raw_sym = str(row.get("Symbol") or "").strip().upper()
             dt = str(row.get("Date") or "").strip()
-            if not sym or not dt:
+            if not raw_sym or not dt:
                 continue
+            sym = _canonical_symbol(raw_sym)
+            lc = lifecycle_map.get(raw_sym) or lifecycle_map.get(sym) or {}
+            status = lc.get("fno_status", "ACTIVE")
             by_sym.setdefault(sym, []).append({
                 "Date": dt,
+                "Raw_Symbol": raw_sym,
+                "FnO_Status": status,
                 "Spot": float(row.get("Spot") or 0.0),
                 "Put_Wall_K": float(row.get("Put_Wall_K") or 0.0),
                 "D_Put_Sigma": float(row.get("D_Put_Sigma") or 0.0),
@@ -78,6 +114,15 @@ def main(csv_path="data/fno_history_3y.csv"):
                 "Composite_Score": float(row.get("Composite_Score") or 50.0),
                 "Ban_Flag": str(row.get("Ban_Flag") or "NORMAL").strip().upper(),
             })
+
+    # Deduplicate by Date per canonical symbol (preferring newest/non-zero Spot)
+    for sym, rows in list(by_sym.items()):
+        dedup = {}
+        for r in rows:
+            dt = r["Date"]
+            if dt not in dedup or (dedup[dt]["Spot"] <= 0 and r["Spot"] > 0):
+                dedup[dt] = r
+        by_sym[sym] = sorted(dedup.values(), key=lambda x: x["Date"])
 
     # A. Put-wall breach test (5D and 20D)
     wall_res = run_put_wall_breach_test(by_sym, horizons=(5, 20))
