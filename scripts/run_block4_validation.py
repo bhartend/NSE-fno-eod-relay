@@ -6,6 +6,36 @@ import sys
 sys.path.append(os.path.dirname(os.path.abspath(__file__)))
 from build_modified_pcr_3y import compute_cash_delivery_block4
 
+SYMBOL_ALIASES = {
+    "ICICIPRULI": "ICICILIFE",
+    "LTIM": "LTM",
+}
+LIFECYCLE_PATH = "data/fno_lifecycle_status.csv"
+
+
+def _canonical_symbol(sym):
+    s = str(sym or "").strip().upper()
+    return SYMBOL_ALIASES.get(s, s)
+
+
+def _load_lifecycle_map(path=LIFECYCLE_PATH):
+    out = {}
+    if not os.path.exists(path):
+        return out
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace", newline="") as f:
+            for row in csv.DictReader(f):
+                norm = {(k or "").strip().lower(): (v or "").strip() for k, v in row.items() if k}
+                sym = str(norm.get("symbol") or "").strip().upper()
+                if not sym:
+                    continue
+                canon = str(norm.get("canonical_symbol") or norm.get("canonical symbol") or _canonical_symbol(sym)).strip().upper()
+                status = str(norm.get("fno_status") or norm.get("fno status") or norm.get("status") or "ACTIVE").strip().upper()
+                out[sym] = {"canonical_symbol": canon, "fno_status": status}
+    except Exception:
+        pass
+    return out
+
 
 def _mean(vals):
     clean = [float(v) for v in vals if v is not None and not math.isnan(float(v))]
@@ -65,9 +95,10 @@ def _load_deliv_history(deliv_dir="data/deliv_history"):
         ymd = fname[6:14]
         with open(os.path.join(deliv_dir, fname), "r", encoding="utf-8", errors="replace", newline="") as f:
             for r in csv.DictReader(f):
-                sym = str(r.get("Symbol", "") or "").strip().upper()
-                if not sym:
+                raw_sym = str(r.get("Symbol", "") or "").strip().upper()
+                if not raw_sym:
                     continue
+                sym = _canonical_symbol(raw_sym)
                 try:
                     dp = float(r.get("Deliv_Per", 0.0) or 0.0)
                     trd_q = float(r.get("TTL_TRD_QTY", 0.0) or 0.0)
@@ -78,6 +109,7 @@ def _load_deliv_history(deliv_dir="data/deliv_history"):
                     continue
                 by_sym.setdefault(sym, []).append({
                     "date": ymd,
+                    "raw_symbol": raw_sym,
                     "close": close_p,
                     "deliv_per": dp,
                     "trd_qty": trd_q,
@@ -87,8 +119,13 @@ def _load_deliv_history(deliv_dir="data/deliv_history"):
                     "is_rebalance": False,
                     "is_event": False,
                 })
-    for sym in by_sym:
-        by_sym[sym].sort(key=lambda x: x["date"])
+    for sym, rows in list(by_sym.items()):
+        dedup = {}
+        for r in rows:
+            dt = r["date"]
+            if dt not in dedup or (dedup[dt]["close"] <= 0 and r["close"] > 0):
+                dedup[dt] = r
+        by_sym[sym] = sorted(dedup.values(), key=lambda x: x["date"])
     return by_sym
 
 
@@ -97,15 +134,21 @@ def main(csv_path="data/fno_history_3y.csv"):
         print(f"Missing {csv_path}")
         return
 
+    lifecycle_map = _load_lifecycle_map()
     by_sym = {}
     with open(csv_path, "r", encoding="utf-8", errors="replace", newline="") as f:
         for row in csv.DictReader(f):
-            sym = str(row.get("Symbol") or "").strip().upper()
+            raw_sym = str(row.get("Symbol") or "").strip().upper()
             dt = str(row.get("Date") or "").strip()
-            if not sym or not dt:
+            if not raw_sym or not dt:
                 continue
+            sym = _canonical_symbol(raw_sym)
+            lc = lifecycle_map.get(raw_sym) or lifecycle_map.get(sym) or {}
+            status = lc.get("fno_status", "ACTIVE")
             by_sym.setdefault(sym, []).append({
                 "Date": dt,
+                "Raw_Symbol": raw_sym,
+                "FnO_Status": status,
                 "Spot": float(row.get("Spot") or 0.0),
                 "Vol_21D": float(row.get("Vol_21D") or 0.068),
                 "Logit_Lt": float(row.get("Logit_Lt") or 0.0),
@@ -113,6 +156,14 @@ def main(csv_path="data/fno_history_3y.csv"):
                 "Block3_Score": float(row.get("Block3_Score") or 50.0),
                 "Ban_Flag": str(row.get("Ban_Flag") or "NORMAL").strip().upper(),
             })
+
+    for sym, rows in list(by_sym.items()):
+        dedup = {}
+        for r in rows:
+            dt = r["Date"]
+            if dt not in dedup or (dedup[dt]["Spot"] <= 0 and r["Spot"] > 0):
+                dedup[dt] = r
+        by_sym[sym] = sorted(dedup.values(), key=lambda x: x["Date"])
 
     deliv_by_sym = _load_deliv_history("data/deliv_history")
     variants = [
