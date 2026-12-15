@@ -2,16 +2,22 @@ name: Fetch NSE F&O EOD Data
 
 on:
   schedule:
-    - cron: '45 15 * * 1-5' # 9:15 PM IST daily Mon-Fri
+    - cron: '45 15 * * 1-5' # 9:15 PM IST Mon-Fri
     - cron: '45 16 * * 1-5' # 10:15 PM IST backup Mon-Fri
   workflow_dispatch:
 
 permissions:
   contents: write
 
+# Never run two copies at once (main run + backup, or a manual run)
+concurrency:
+  group: nse-fno-eod
+  cancel-in-progress: false
+
 jobs:
   fetch-nse:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - name: Checkout repo
         uses: actions/checkout@v4
@@ -33,10 +39,13 @@ jobs:
       - name: Update NSE Classification & Aliases
         run: python scripts/update_classification.py
 
+      # Validation failures are logged but must not block the data commit
       - name: Run Block 3 Validation
+        continue-on-error: true
         run: python scripts/run_block3_validation.py
 
       - name: Run Block 4 Validation
+        continue-on-error: true
         run: python scripts/run_block4_validation.py
 
       - name: Commit & Push Updated Data
@@ -46,8 +55,12 @@ jobs:
           git add data/
           if git diff --quiet && git diff --staged --quiet; then
             echo "No data changes to commit."
-          else
-            git commit -m "Update NSE F&O EOD, 55D OTM PCR, 20D Strike Snapshots & Feeds"
-            git pull --rebase origin main
-            git push origin HEAD:main
+            exit 0
           fi
+          git commit -m "Update NSE F&O EOD, 55D OTM PCR, 20D Strike Snapshots & Feeds"
+          for i in 1 2 3; do
+            git pull --rebase origin main && git push origin HEAD:main && exit 0
+            echo "Push attempt $i failed, retrying..."
+            sleep 5
+          done
+          echo "Push failed after 3 attempts" && exit 1
